@@ -2,64 +2,68 @@
 
 Last updated: **2026-12-26**
 
-## Current Stage
+## Milestone Tag
 
-**Step 03 — Accessible `Circuit.jsx`, order-independent navigation, and `backend/checks.py`.**
-Backend pytest suite (`12 passed`), frontend Node regression suites (`7 passed`), and Vite production build (`209ms`) all pass. Live browser/keyboard inspection and physical Android TalkBack testing remain skipped/open as noted below.
+**`STABLE NON-AI BASELINE` (Step 04)** — All core non-AI learning flows are verified with backend tests (`12 passed`), frontend Node tests (`12 passed`), Vite production build (`Pass`), and real Chrome Playwright E2E smoke tests (`6 passed`). Zero cloud services, zero AI models, zero remote fonts.
 
-## Files Created or Updated in Step 03
-
-### Backend (`backend/`)
-- `backend/checks.py` — reusable pure checks for language-independent ASCII IDs, missing/duplicate IDs, self-links, duplicate undirected links, invalid/out-of-bounds boxes, nonfinite values (`NaN`/`inf` and `bool`), and broken traversals; includes `check_diagram_dict()` for pre-flight/unit testing
-- `backend/models.py` — delegates box, ID, link, and traversal validation to `backend/checks.py` (single source of truth) and checks finite numbers in `GraphSection.points`
-- `backend/test_app.py` — added 3 regression tests (total `12`): missing ID + self-link + nonfinite + localized ID rejection; shuffled `parts` array preserving traversal; unknown node + out-of-bounds box + broken link
+## Files Created or Updated in Step 04
 
 ### Frontend (`frontend/`)
-- `frontend/circuitLogic.js` — pure order-independent graph builder, topology guard (`verified_series_loop` vs `unknown_layout`), closed-loop step transition logic (`getStepTransition`), neighbor lookup, and shared `400 × 280` SVG coordinate table with a true 14-unit gap between cell plates and conventional current polarity on the series ammeter
-- `frontend/Circuit.jsx` — semantic HTML ordered list outside the `aria-hidden="true"` SVG as the primary screen-reader path; connected neighbours list treating wires as connections; **Previous**, **Next** (closes loop back to first part, announces completion, and stops), **Replay text**, and **Back to overview**; outline + text + shape (`◆`/`✓`/`○`) highlighting; honest visited tracking without claiming comprehension; unknown-layout warning omitting uncertain relationships; zero drag handlers
-- `frontend/App.jsx` — integrates `Circuit` and `circuitLogic.js`, tracks `loopCompleted` and `visitedIds`, handles Replay text (`clear + 40ms` re-announce), and shifts focus cleanly at loop-complete and start boundaries
-- `frontend/styles.css` — styles for semantic part states (dashed/solid/thick), connected neighbor buttons, warning banner, loop-complete banner, NCERT SVG symbols (short thick `−` / long thin `+` cell plates, closed plug key `(•)`, filament lamp, series ammeter `A`), and diamond/circle selection markers
-- `frontend/circuit.test.js` — 4 Node built-in regression tests executing real `circuitLogic.js` (shuffled JSON part order + 14-unit cell gap check; unknown node + out-of-bounds box + broken link omitted safely; closed-loop return + completion + stop; `Circuit.jsx` semantic list outside `aria-hidden` SVG and zero drag handlers)
-- `frontend/package.json` — updated `"test"` to run both `a11y.test.js` and `circuit.test.js`
+- `frontend/audio.js` — single playback controller (`createAudioController`) preferring safe relative reviewed local audio (`provenance === "reviewed_pack"`) and using `speechSynthesis` strictly with a real `hi-IN` voice as a temporary fallback; handles late `voiceschanged` loading, missing engine, wrong language, cancellation tokens (`playbackToken`), `pagehide`/`beforeunload` cleanup, explicit opt-in narration toggle (default OFF, never auto-plays over TalkBack), and validated non-sensitive `localStorage` preferences (`sparshstem.audioPrefs.v1`)
+- `frontend/audio.test.js` — 5 Node regression tests covering reviewed-audio precedence & unsafe URL rejection, default-off & validated `localStorage` prefs, missing engine / wrong language / late voice loading / cleanup, rapid part changes keeping only the final clip active while ignoring stale callbacks, and reviewed local audio play/pause/rate
+- `frontend/App.jsx` — wires one StrictMode-safe `createAudioController()` instance with `destroy()` cleanup; stops stale speech on part change, lesson start, overview return, language switch, and retry; adds bilingual audio status copy and handlers
+- `frontend/Circuit.jsx` — adds accessible audio controls panel (`role="switch"` app narration toggle, Play/Pause/Resume, Stop, Replay, `0.75×`–`1.5×` speed `<select>`, honest voice/source notice, and non-blocking error banner) while keeping the full Hindi transcript and primary semantic `<ol>` route always available
+- `frontend/styles.css` — styles for audio panel, switch toggle, speed select, warning/source notes, and active clip status (`48px` targets, double-ring focus, WCAG AA+ contrast)
+- `frontend/vite.config.js` — reads `SPARSH_API_TARGET` for isolated E2E testing and **fixed real bug**: changed proxy key `"/api"` → `"/api/"` so flat frontend module `/api.js` is no longer proxied to FastAPI (`404`)
+- `frontend/index.html` — added empty inline favicon (`data:,`) to prevent harmless `404` console noise
+- `frontend/a11y.test.js` — added regression guard ensuring `vite.config.js` uses `"/api/"`
+- `frontend/playwright.config.js` — isolated FastAPI (`127.0.0.1:8010`) + Vite (`127.0.0.1:5174`) Playwright config defaulting to installed system Chrome (`channel: "chrome"`) with `PW_USE_CHROME=0` option for bundled Chromium; `60s` server startup timeout
+- `frontend/e2e.spec.js` — 6 browser smoke tests separate from `frontend/dist/`: startup + accessible-name part switching + closed-loop stop, failed `/api/packs` recovery via Retry, missing speech engine keeping Hindi transcript, keyboard navigation + boundary focus anchoring, `360×800` phone viewport zero horizontal overflow, and rapid part changes cancelling stale speech with only final clip active
+- `frontend/package.json` & `frontend/package-lock.json` — added pinned devDependency `@playwright/test@1.66.1`, updated `"test"` to include `audio.test.js`, added `"test:e2e"`
 
 ### Root Docs
-- `README.md` — updated stage banner, file tree, and plain-English Step 03 concepts
-- `STATUS.md` — updated with Step 03 commands, evidence, skipped checks, and next step
+- `README.md` — updated stage banner, file tree, Playwright & Chromium install commands, `hi-IN` device voice note, and concept explanations
+- `STATUS.md` — tagged **`STABLE NON-AI BASELINE`** with exact commands, bug caught/fixed, device voice inventory, results, skipped checks, and next step
 
-### Unchanged
-- `backend/main.py`, `backend/sample.json`, `backend/requirements.txt`, `frontend/index.html`, `frontend/api.js`, `frontend/main.jsx`, `frontend/vite.config.js`, `frontend/a11y.test.js`, `frontend/package-lock.json`
+### Unchanged Backend (`backend/`)
+- `backend/main.py`, `backend/models.py`, `backend/checks.py`, `backend/sample.json`, `backend/test_app.py`, `backend/requirements.txt` — preserved unchanged.
 
 ## Commands Run and Evidence
 
 1. **Pre-change check**
-   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -v` → `9 passed, 1 warning in 1.85s`
-   - `Set-Location frontend; npm test` → `3 pass, 0 fail in 109.90ms`
-   - `git status --short --branch` → `## main...origin/main` (clean)
-2. **Post-change verification (after adjusting selected SVG state label Y-position to avoid colliding with cell/bulb/ammeter symbols)**
-   - Backend: `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -v` → **`12 passed, 1 warning in 0.62s`** (`StarletteDeprecationWarning: Using httpx with starlette.testclient is deprecated; install httpx2 instead.`).
-   - Frontend tests: `Set-Location frontend; npm test` → **`7 pass, 0 fail in 128.03ms`** (`a11y.test.js` + `circuit.test.js`).
-   - Production build: `Set-Location frontend; npm run build` → **Pass** (`dist/index.html 0.48 kB`, `dist/assets/index-B1AbSiR6.css 10.51 kB`, `dist/assets/index-Cj82kln7.js 246.09 kB`, `209ms`).
+   - `pytest -v` → `12 passed, 1 warning in 6.24s`; `npm test` → `7 pass, 0 fail`; `C:` free disk `9.31 GB`; `git status` clean on `main...origin/main`.
+2. **Playwright install & real bug caught**
+   - `Set-Location frontend; npm install --save-dev --save-exact @playwright/test` → `@playwright/test@1.66.1`, `0 vulnerabilities`.
+   - First E2E run failed all 6 because `vite.config.js` proxied `"/api"` as a prefix, forwarding `/api.js` to FastAPI (`404 Not Found`) in dev! Fixed by changing `"/api"` → `"/api/"` and adding a regression check in `a11y.test.js`.
+   - Second E2E run passed 5/6; Test 1 hit strict-mode matching both the polite `role="status"` region and `<p id="part-explanation">`. Scoped those two assertions to `#part-explanation` and `.loop-banner`.
+3. **Final verification (all green)**
+   - Backend: `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -v` → **`12 passed, 1 warning in 23.88s`** (slow due to concurrent Chrome voice probe; Starlette deprecation notice for `httpx`).
+   - Frontend unit/regression: `Set-Location frontend; npm test` → **`12 pass, 0 fail`** (`a11y.test.js`, `circuit.test.js`, `audio.test.js`).
+   - Production build: `Set-Location frontend; npm run build` → **Pass** (`dist/index.html 0.51 kB`, `dist/assets/index-CJAfIzFC.css 11.84 kB`, `dist/assets/index-DKH06zwM.js 259.16 kB`, `5.00s` under concurrent load).
+   - Playwright E2E (solo run): `Set-Location frontend; npm run test:e2e` → **`6 passed (1.7m)`** against isolated FastAPI `8010` + Vite `5174` in system Google Chrome `159.0.8154.113`.
+4. **Local device voice probe (system Chrome on Windows 11)**
+   - Found 7 local voices including **2 `hi-IN` voices**: `Microsoft Hemant - Hindi (India)` (`hi-IN`, `local: true`) and `Microsoft Kalpana - Hindi (India)` (`hi-IN`, `local: true`), plus `en-US` and `en-IN` voices.
 
 ## Verification Status
 
 | Check | Status | Reason / Evidence |
 | --- | --- | --- |
-| Backend tests (`pytest -v`) | **Pass** | `12 passed, 1 warning in 0.62s` — includes `checks.py` and reordered JSON tests. |
-| Frontend tests (`npm test`) | **Pass** | `7 pass, 0 fail` — contrast/a11y invariants, reordered parts, cell gap, unknown layout omission, loop completion + stop, no drag handlers. |
-| Production frontend build (`npm run build`) | **Pass** | Built cleanly in `209ms` into `frontend/dist/`. |
-| Live browser & keyboard-only UI demo | **Skipped** | Chrome remote debugging (`chrome://inspect/#remote-debugging`, `DevToolsActivePort`) was unavailable in Step 01 and not enabled here; manual steps listed in reply. |
-| Physical Android TalkBack test | **Skipped** | Requires a real Android device with TalkBack (confirm zero double-read with `aria-hidden` SVG, loop-complete announcement, Replay text timing, and mixed Hindi/English TTS). |
+| Backend tests (`pytest -v`) | **Pass** | `12 passed, 1 warning` (Starlette deprecation notice for `httpx`). |
+| Frontend unit/regression (`npm test`) | **Pass** | `12 pass, 0 fail` — contrast/a11y, proxy slash guard, circuit order/gap/loop, audio guards & rapid switch. |
+| Production build (`npm run build`) | **Pass** | Clean build into `frontend/dist/`; Playwright stays dev-only and out of bundle. |
+| Playwright E2E (`npm run test:e2e`) | **Pass** | `6 passed (1.7m)` on isolated FastAPI `8010` + Vite `5174` via system Chrome (`channel: "chrome"`). |
+| Bundled Chromium install (`npx playwright install chromium`) | **Skipped** | Deferred to conserve `C:` disk (`9.31 GB` free); system Chrome ran E2E cleanly. Install command documented in README. |
+| Real Android TalkBack & `hi-IN` device voice check | **Skipped** | Requires physical Android hardware; target devices may lack offline `hi-IN` TTS until installed in Android Speech Services. |
 
 ## Open Risks
 
-- **SVG symbol spacing & Hindi labels need visual eyes**: Calculated coordinates leave clear gaps between plates, wires, outer outlines, and `"◆ चुना गया"`, but real font metrics on Windows (`Nirmala UI`) and Android (`Noto Sans Devanagari`) need visual confirmation at `360px` and `200%` zoom.
-- **Replay text `40ms` timer**: Clearing then re-setting the polite live region works on common screen readers, but actual Android TalkBack cadence should be checked on hardware.
-- **Static & logic tests do not replace real browser Tab/TalkBack testing**.
+- **Android offline `hi-IN` TTS voice availability**: This Windows 11 laptop has `Hemant` and `Kalpana` (`hi-IN`), but shared low-end Android phones may have zero `hi-IN` voices or only English voices — reviewed recorded Hindi audio assets should be preferred in later steps.
+- **Physical TalkBack + real human ear check**: Automated tests used mocked `speechSynthesis` for rapid switching and missing-engine checks; real TalkBack focus/narration coexistence still needs device testing.
 - **Starlette `1.11.2` deprecation warning on `httpx`**: Carried over from Step 01.
-- **Low `C:` free disk (`9.55 GB`) and tight RAM (`1.31 GB` free at Stage 0)**: Carried over for later AI/PDF stages.
+- **Low `C:` free disk (`9.31 GB`) and tight RAM (`1.31 GB` free at Stage 0)**: Avoid installing bundled Chromium (`~350+ MB`) or pulling Ollama weights onto `C:`.
 
 ## Next Step
 
-1. Visually inspect the schematic SVG, true cell plate gap, and keyboard-only flow (including completing the closed loop and pressing **Replay text**) in a browser.
-2. Optionally commit Step 03 locally when verified.
-3. Share the prompt for Step 04 when ready.
+1. Optionally run `git status` and create a local commit/tag for the **stable non-AI baseline** (`git tag stable-non-ai-baseline`).
+2. Run a real manual check in your browser with Windows `hi-IN` speech (`Hemant` / `Kalpana`) and on an Android phone with TalkBack when available.
+3. Share the prompt for Step 05 when ready.

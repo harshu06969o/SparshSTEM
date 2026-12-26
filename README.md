@@ -4,7 +4,7 @@ A GHCI 27 Accessible Learning prototype for visually impaired learners in Classe
 
 The goal is a two-part system: prepare **reviewed** interactive Hindi lessons with local AI assistance, and let Android learners use those lesson packs **offline**.
 
-> Current stage: **Step 03 — Accessible circuit schematic, link-verified navigation, and `backend/checks.py`.** API preserved; textbook single-loop SVG shares one coordinate system with true cell-plate gap, while the semantic HTML list outside the SVG is the primary screen-reader path.
+> Current stage: **Step 04 — Stable non-AI baseline.** Single playback controller (`audio.js`), TalkBack-safe narration toggle, Playwright E2E smoke suite (`6 passed`), backend suite (`12 passed`), frontend unit tests (`12 passed`), and production build all green.
 
 ## Project Structure
 
@@ -28,7 +28,11 @@ SparshSTEM/
 │   ├── styles.css         # High-contrast ordinary CSS (#F5F7F4, #102F39, #00756F, #F6C765), no remote fonts
 │   ├── a11y.test.js       # Node built-in contrast and accessibility invariant regression tests
 │   ├── circuit.test.js    # Node regression tests for shuffled order, broken links, loop stop, and cell gap
-│   ├── package.json       # Pinned exact React and Vite versions (+ npm test script)
+│   ├── audio.js           # Single playback controller (reviewed local audio first, strict hi-IN fallback)
+│   ├── audio.test.js      # Node regression tests for voices, preferences, cancellation, and rapid switching
+│   ├── playwright.config.js # Isolated FastAPI (8010) + Vite (5174) Playwright config (system Chrome default)
+│   ├── e2e.spec.js        # Browser smoke tests kept separate from the production bundle
+│   ├── package.json       # Pinned exact React, Vite, and @playwright/test versions
 │   └── package-lock.json  # Commit-ready dependency lockfile
 ├── AGENTS.md              # Permanent engineering, safety, and workflow rules
 ├── README.md              # Overview, scope checklist, setup notes, and concept guide
@@ -88,6 +92,22 @@ npm test
 npm run build
 npm run dev
 ```
+
+### Browser Smoke Tests (Playwright)
+
+Tests run against an isolated FastAPI (`127.0.0.1:8010`) + Vite (`127.0.0.1:5174`) server pair and stay completely separate from `frontend/dist/`:
+
+```bash
+cd frontend
+# Run using system Google Chrome (avoids extra disk download on small C: drives):
+npm run test:e2e
+
+# Optional: install Playwright's bundled Chromium (note: ~350+ MB download) and run against it:
+npx playwright install chromium
+PW_USE_CHROME=0 npm run test:e2e   # PowerShell: $env:PW_USE_CHROME="0"; npm run test:e2e
+```
+
+On this Windows 11 laptop, Chrome reports two local `hi-IN` voices (`Microsoft Hemant - Hindi (India)` and `Microsoft Kalpana - Hindi (India)`). Low-end Android devices may lack an offline `hi-IN` voice until downloaded in Android Speech Services; in that case the UI disables speech playback cleanly and keeps the full Hindi transcript visible.
 
 Open `http://127.0.0.1:5173` in a browser. Vite proxies `/api/*` requests to `http://127.0.0.1:8000`, so stop the backend server and click **Retry** in the UI to verify the real failure/recovery state.
 
@@ -183,3 +203,6 @@ Do **not** download model weights or install global Python packages yet. When yo
 - **Primary semantic HTML list + `aria-hidden` SVG**: Marking the decorative schematic `aria-hidden="true"` prevents screen readers from announcing every circuit component twice while the ordered HTML list outside the SVG carries all navigation, connected neighbours, and controls without dragging or mouse input.
 - **Safe unknown-layout fallback**: Arbitrary or damaged graphs are labeled `unknown_layout` instead of being forced into a series-circuit diagram; uncertain links are omitted cleanly.
 - **Visited vs comprehension**: Tracking `visitedIds` records only which parts a learner opened (`देखा गया` / `Visited`), never claiming mastery or understanding.
+- **Single playback controller + cancellation token (`playbackToken`)**: Every `playClip()` or `stop()` increments a counter so late `onend` / `onerror` callbacks from cancelled utterances never overwrite the currently active part clip.
+- **Strict `hi-IN` voice guard & opt-in narration toggle**: App narration defaults to **OFF** so it never talks over Android TalkBack, never auto-plays when switched on, and refuses to read Hindi text with a non-`hi-IN` voice.
+- **Vite proxy trailing slash (`"/api/"`)**: Without the trailing slash, Vite's prefix proxy forwarded `/api.js` to FastAPI (`404`) during dev and E2E runs; `"/api/"` matches only API endpoints while serving `api.js` locally.

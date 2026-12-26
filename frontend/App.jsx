@@ -1,8 +1,22 @@
 // Accessible Hindi-first learner shell coordinating API loading and Circuit navigation.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchPackById, fetchPackList } from "./api.js";
+import { createAudioController, findReviewedAudioAsset } from "./audio.js";
 import Circuit from "./Circuit.jsx";
 import { buildCircuitModel, getStepTransition } from "./circuitLogic.js";
+
+const INITIAL_AUDIO_STATE = {
+  mode: "idle",
+  sourceType: "none",
+  voiceStatus: "checking",
+  voiceName: "",
+  availableLangs: [],
+  activeClipId: null,
+  narrationEnabled: false,
+  rate: 1,
+  errorCode: null,
+  cancelReason: null,
+};
 
 const PROVENANCE_LABELS = {
   hi: {
@@ -82,6 +96,29 @@ const UI_COPY = {
     announceOverview: "पाठ परिचय खुल गया।",
     announceRetrying: "पाठ दोबारा लोड किया जा रहा है।",
     secondaryPackLabel: "English title",
+    audioSectionHeading: "ऑडियो वाचन (वैकल्पिक)",
+    narrationToggleOn: "✓ ऐप वाचन: चालू",
+    narrationToggleOff: "○ ऐप वाचन: बंद",
+    narrationTalkBackNote: "TalkBack के ऊपर न बोलने के लिए ऐप वाचन डिफ़ॉल्ट रूप से बंद रहता है। चालू करने पर भी ऑडियो अपने-आप नहीं चलता।",
+    audioSourceReviewed: "स्रोत: समीक्षित स्थानीय ऑडियो।",
+    audioSourceSpeech: (name) => `अस्थायी ब्राउज़र आवाज़ (hi-IN): ${name || "हिन्दी"}`,
+    audioMissingEngine: "इस डिवाइस पर ब्राउज़र आवाज़ इंजन उपलब्ध नहीं है। पूरा हिन्दी पाठ नीचे उपलब्ध है।",
+    audioNoVoices: "अभी कोई hi-IN आवाज़ लोड नहीं हुई है। पूरा हिन्दी पाठ नीचे उपलब्ध है।",
+    audioWrongLanguage: (langs) =>
+      `hi-IN आवाज़ नहीं मिली${langs.length ? ` (मिली भाषाएँ: ${langs.join(", ")})` : ""}। गलत उच्चारण से बचने के लिए वाचन रोका गया है।`,
+    audioChecking: "आवाज़ उपलब्धता जाँची जा रही है...",
+    audioPlaybackError: "ऑडियो चलाते समय समस्या आई। पूरा हिन्दी पाठ नीचे उपलब्ध है।",
+    audioPlayingClip: (name) => `अभी चल रहा: ${name}`,
+    audioPausedClip: (name) => `विराम पर: ${name}`,
+    audioPlay: "चलाएँ",
+    audioPause: "विराम",
+    audioResume: "जारी रखें",
+    audioStop: "बंद करें",
+    audioReplay: "फिर सुनें",
+    audioSpeedLabel: "गति",
+    announceNarrationOn: "ऐप वाचन चालू किया गया। सुनने के लिए चलाएँ बटन दबाएँ।",
+    announceNarrationOff: "ऐप वाचन बंद किया गया।",
+    announceAudioStopped: "ऑडियो बंद किया गया।",
   },
   en: {
     pageTitle: "SparshSTEM — Vidyut Lesson",
@@ -143,11 +180,39 @@ const UI_COPY = {
     announceOverview: "Lesson overview opened.",
     announceRetrying: "Reloading lesson pack.",
     secondaryPackLabel: "Hindi title",
+    audioSectionHeading: "Audio narration (optional)",
+    narrationToggleOn: "✓ App narration: On",
+    narrationToggleOff: "○ App narration: Off",
+    narrationTalkBackNote: "App narration starts off so it does not speak over TalkBack. Turning it on never auto-plays.",
+    audioSourceReviewed: "Source: Reviewed local audio.",
+    audioSourceSpeech: (name) => `Temporary browser voice (hi-IN): ${name || "Hindi"}`,
+    audioMissingEngine: "No browser speech engine is available on this device. The full Hindi transcript remains available below.",
+    audioNoVoices: "No hi-IN voice is loaded yet. The full Hindi transcript remains available below.",
+    audioWrongLanguage: (langs) =>
+      `No hi-IN voice found${langs.length ? ` (available: ${langs.join(", ")})` : ""}. Playback is disabled to avoid reading Hindi in the wrong language.`,
+    audioChecking: "Checking available voices...",
+    audioPlaybackError: "Audio playback failed. The full Hindi transcript remains available below.",
+    audioPlayingClip: (name) => `Now playing: ${name}`,
+    audioPausedClip: (name) => `Paused: ${name}`,
+    audioPlay: "Play",
+    audioPause: "Pause",
+    audioResume: "Resume",
+    audioStop: "Stop",
+    audioReplay: "Replay",
+    audioSpeedLabel: "Speed",
+    announceNarrationOn: "App narration turned on. Press Play to listen.",
+    announceNarrationOff: "App narration turned off.",
+    announceAudioStopped: "Audio stopped.",
   },
 };
 
 function getPartDisplayName(part, uiLang) {
   return uiLang === "hi" ? part.nameHi : part.nameEn;
+}
+
+function buildPartSpeechText(part, neighbors) {
+  const wiresText = neighbors.map(({ link }) => link.labelHi).join(" ");
+  return `${part.nameHi}। ${part.explanationHi}${wiresText ? ` ${wiresText}` : ""}`;
 }
 
 export default function App() {
@@ -162,13 +227,29 @@ export default function App() {
   const [showExplanation, setShowExplanation] = useState(false);
   const [reloadCount, setReloadCount] = useState(0);
   const [announcement, setAnnouncement] = useState("");
+  const [audioState, setAudioState] = useState(INITIAL_AUDIO_STATE);
 
   const partHeadingRef = useRef(null);
   const startButtonRef = useRef(null);
   const pendingFocusRef = useRef(null);
   const replayTimerRef = useRef(null);
+  const audioRef = useRef(null);
 
   const copy = UI_COPY[uiLang];
+
+  // Single audio controller created per mount so React StrictMode and unmount clean up cleanly.
+  useEffect(() => {
+    const controller = createAudioController();
+    audioRef.current = controller;
+    const unsubscribe = controller.subscribe(setAudioState);
+    return () => {
+      unsubscribe();
+      controller.destroy();
+      if (audioRef.current === controller) {
+        audioRef.current = null;
+      }
+    };
+  }, []);
 
   // Build validated, order-independent circuit structure once per loaded diagram.
   const circuitModel = useMemo(
@@ -266,6 +347,7 @@ export default function App() {
   }
 
   const handleRetry = useCallback(() => {
+    audioRef.current?.stop("retry");
     setAnnouncement(UI_COPY[uiLang].announceRetrying);
     setReloadCount((count) => count + 1);
   }, [uiLang]);
@@ -274,6 +356,7 @@ export default function App() {
     if (nextLang === uiLang) {
       return;
     }
+    audioRef.current?.stop("language_change");
     setUiLang(nextLang);
     announceNow(UI_COPY[nextLang].announceLang);
   }
@@ -282,6 +365,7 @@ export default function App() {
     if (!circuitModel || circuitModel.route.length === 0) {
       return;
     }
+    audioRef.current?.stop("lesson_start");
     const firstId = circuitModel.route[0];
     const firstPart = circuitModel.partsById.get(firstId);
     pendingFocusRef.current = "partHeading";
@@ -309,6 +393,7 @@ export default function App() {
     if (!started) {
       pendingFocusRef.current = "partHeading";
     }
+    audioRef.current?.stop("part_change");
     setStarted(true);
     setStepIndex(targetIndex);
     setLoopCompleted(false);
@@ -347,6 +432,7 @@ export default function App() {
       pendingFocusRef.current = "partHeading";
     }
 
+    audioRef.current?.stop("part_change");
     setStepIndex(transition.nextIndex);
     setLoopCompleted(transition.loopCompleted);
     setShowExplanation(false);
@@ -401,6 +487,7 @@ export default function App() {
   }
 
   function handleReturnToOverview() {
+    audioRef.current?.stop("overview_return");
     pendingFocusRef.current = "startButton";
     setStarted(false);
     setLoopCompleted(false);
@@ -408,9 +495,55 @@ export default function App() {
     announceNow(copy.announceOverview);
   }
 
+  function buildClipRequest(part, neighbors) {
+    return {
+      clipId: part.id,
+      audioAsset: findReviewedAudioAsset(pack, part.id),
+      text: buildPartSpeechText(part, neighbors),
+    };
+  }
+
+  function handleToggleNarration(nextEnabled) {
+    audioRef.current?.setNarrationEnabled(nextEnabled);
+    announceNow(nextEnabled ? copy.announceNarrationOn : copy.announceNarrationOff);
+  }
+
+  function handleAudioPlayPause(part, neighbors) {
+    if (!audioRef.current || !part) {
+      return;
+    }
+    if (audioState.mode === "playing" && audioState.activeClipId === part.id) {
+      audioRef.current.pause();
+      return;
+    }
+    if (audioState.mode === "paused" && audioState.activeClipId === part.id) {
+      audioRef.current.resume();
+      return;
+    }
+    audioRef.current.playClip(buildClipRequest(part, neighbors));
+  }
+
+  function handleAudioStop() {
+    audioRef.current?.stop("user_stop");
+    announceNow(copy.announceAudioStopped);
+  }
+
+  function handleAudioReplay(part, neighbors) {
+    if (!audioRef.current || !part) {
+      return;
+    }
+    audioRef.current.replay(buildClipRequest(part, neighbors));
+  }
+
+  function handleAudioRateChange(nextRate) {
+    audioRef.current?.setRate(nextRate);
+  }
+
   const route = circuitModel?.route ?? [];
   const selectedPartId = started ? route[stepIndex] : null;
   const selectedPart = selectedPartId ? circuitModel?.partsById.get(selectedPartId) : null;
+  const activeAudioAsset =
+    pack && selectedPartId ? findReviewedAudioAsset(pack, selectedPartId) : null;
   const provenanceText = pack
     ? PROVENANCE_LABELS[uiLang][pack.provenance] ?? pack.provenance
     : "";
@@ -571,11 +704,18 @@ export default function App() {
               uiLang={uiLang}
               copy={copy}
               partHeadingRef={partHeadingRef}
+              audioState={audioState}
+              activeAudioAsset={activeAudioAsset}
               onSelectPartId={handleSelectPartById}
               onMove={handleMove}
               onToggleExplanation={handleToggleExplanation}
               onReplayText={handleReplayText}
               onReturnToOverview={handleReturnToOverview}
+              onToggleNarration={handleToggleNarration}
+              onAudioPlayPause={handleAudioPlayPause}
+              onAudioStop={handleAudioStop}
+              onAudioReplay={handleAudioReplay}
+              onAudioRateChange={handleAudioRateChange}
             />
 
             <footer className="page-footer">

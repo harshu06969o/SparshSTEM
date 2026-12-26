@@ -1,4 +1,5 @@
 // Accessible circuit explorer: semantic HTML list as primary path plus synchronized inline SVG.
+import { ALLOWED_RATES } from "./audio.js";
 import {
   SCHEMATIC_VIEW_H,
   SCHEMATIC_VIEW_W,
@@ -233,11 +234,18 @@ export default function Circuit({
   uiLang,
   copy,
   partHeadingRef,
+  audioState,
+  activeAudioAsset,
   onSelectPartId,
   onMove,
   onToggleExplanation,
   onReplayText,
   onReturnToOverview,
+  onToggleNarration,
+  onAudioPlayPause,
+  onAudioStop,
+  onAudioReplay,
+  onAudioRateChange,
 }) {
   const { route, partsById, topology, omittedLinkCount, schematic } = model;
   const selectedPartId = started ? route[stepIndex] : null;
@@ -246,6 +254,24 @@ export default function Circuit({
   const nextDisabled =
     !started || (!model.isClosedLoop && stepIndex === route.length - 1) || loopCompleted;
   const prevDisabled = !started || (!loopCompleted && stepIndex === 0);
+  const hasReviewedAudio = Boolean(activeAudioAsset);
+  const audioAvailable = hasReviewedAudio || audioState.voiceStatus === "ready";
+  const isPlayingThisPart =
+    audioState.mode === "playing" && audioState.activeClipId === selectedPartId;
+  const isPausedThisPart =
+    audioState.mode === "paused" && audioState.activeClipId === selectedPartId;
+  const canStartAudio = audioState.narrationEnabled && audioAvailable;
+  const voiceStatusMessage = hasReviewedAudio
+    ? copy.audioSourceReviewed
+    : audioState.voiceStatus === "ready"
+    ? copy.audioSourceSpeech(audioState.voiceName)
+    : audioState.voiceStatus === "missing_engine"
+    ? copy.audioMissingEngine
+    : audioState.voiceStatus === "wrong_language"
+    ? copy.audioWrongLanguage(audioState.availableLangs)
+    : audioState.voiceStatus === "no_voices"
+    ? copy.audioNoVoices
+    : copy.audioChecking;
 
   return (
     <div className="circuit-workspace">
@@ -408,6 +434,100 @@ export default function Circuit({
                 })}
               </ul>
             )}
+          </div>
+
+          <div className="audio-panel" aria-label={copy.audioSectionHeading}>
+            <div className="audio-header-row">
+              <h3 className="subsection-heading">{copy.audioSectionHeading}</h3>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={audioState.narrationEnabled}
+                className={
+                  audioState.narrationEnabled
+                    ? "btn audio-switch audio-switch-on"
+                    : "btn audio-switch"
+                }
+                onClick={() => onToggleNarration(!audioState.narrationEnabled)}
+              >
+                {audioState.narrationEnabled
+                  ? copy.narrationToggleOn
+                  : copy.narrationToggleOff}
+              </button>
+            </div>
+
+            <p className="audio-note">{copy.narrationTalkBackNote}</p>
+            <p
+              className={
+                audioAvailable ? "audio-source-line" : "audio-warning-line"
+              }
+            >
+              {voiceStatusMessage}
+            </p>
+
+            {(audioState.errorCode === "audio_error" ||
+              audioState.errorCode === "speech_error") && (
+              <p className="audio-warning-line" role="alert">
+                {copy.audioPlaybackError}
+              </p>
+            )}
+
+            {(isPlayingThisPart || isPausedThisPart) && (
+              <p className="audio-active-line">
+                {isPlayingThisPart
+                  ? copy.audioPlayingClip(getPartName(selectedPart, uiLang))
+                  : copy.audioPausedClip(getPartName(selectedPart, uiLang))}
+              </p>
+            )}
+
+            <div className="audio-controls-row">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={!canStartAudio && !isPlayingThisPart && !isPausedThisPart}
+                onClick={() => onAudioPlayPause(selectedPart, neighbors)}
+              >
+                {isPlayingThisPart
+                  ? copy.audioPause
+                  : isPausedThisPart
+                  ? copy.audioResume
+                  : copy.audioPlay}
+              </button>
+              <button
+                type="button"
+                className="btn btn-quiet"
+                disabled={!isPlayingThisPart && !isPausedThisPart}
+                onClick={onAudioStop}
+              >
+                {copy.audioStop}
+              </button>
+              <button
+                type="button"
+                className="btn btn-quiet"
+                disabled={!canStartAudio}
+                onClick={() => onAudioReplay(selectedPart, neighbors)}
+              >
+                {copy.audioReplay}
+              </button>
+            </div>
+
+            <div className="audio-speed-row">
+              <label htmlFor="audio-speed-select" className="audio-speed-label">
+                {copy.audioSpeedLabel}
+              </label>
+              <select
+                id="audio-speed-select"
+                className="audio-speed-select"
+                value={audioState.rate}
+                onChange={(event) => onAudioRateChange(Number(event.target.value))}
+              >
+                {ALLOWED_RATES.map((rate) => (
+                  <option key={rate} value={rate}>
+                    {rate}×
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="study-action-row">

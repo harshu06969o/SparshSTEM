@@ -85,4 +85,8 @@ test("preserves core accessibility controls and media queries", () => {
   assert.match(app, /English/);
   assert.match(app, /हिन्दी/);
   assert.match(app, /pendingFocusRef/);
+
+  // Regression guard: Vite proxy prefix must include trailing slash so /api.js is served locally.
+  const viteConfig = readFileSync(new URL("./vite.config.js", import.meta.url), "utf8");
+  assert.match(viteConfig, /"\/api\/":/);
 });

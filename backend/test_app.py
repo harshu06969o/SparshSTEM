@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from checks import check_diagram_dict
 from main import SAMPLE_PACK_PATH, create_app, load_lesson_packs
 from models import LessonPack
 
@@ -132,3 +133,41 @@ def test_load_lesson_packs_rejects_malformed_fixture_file(tmp_path: Path) -> Non
 
     with pytest.raises(ValidationError):
         load_lesson_packs([broken_file])
+
+
+def test_checks_rejects_missing_id_self_link_nonfinite_and_localized_id() -> None:
+    bad_diagram = copy.deepcopy(_read_sample_dict()["diagram"])
+    bad_diagram["parts"][0]["id"] = ""
+    bad_diagram["parts"][1]["box"] = [float("nan"), 0.14, 0.3, 0.2]
+    bad_diagram["parts"][2]["id"] = "बल्ब_1"
+    bad_diagram["links"].append(
+        {"id": "wire_self", "fromId": "ammeter_1", "toId": "ammeter_1", "labelHi": "स्वयं"}
+    )
+
+    errors = check_diagram_dict(bad_diagram)
+    joined = " | ".join(errors)
+    assert "Invalid or missing part ID" in joined
+    assert "finite numbers" in joined
+    assert "cannot connect 'ammeter_1' to itself" in joined
+
+
+def test_checks_accepts_reordered_parts_without_changing_traversal() -> None:
+    reordered = copy.deepcopy(_read_sample_dict()["diagram"])
+    reordered["parts"] = list(reversed(reordered["parts"]))
+
+    assert check_diagram_dict(reordered) == []
+    pack_data = copy.deepcopy(_read_sample_dict())
+    pack_data["diagram"] = reordered
+    validated = LessonPack.model_validate(pack_data)
+    assert validated.diagram.traversal == ["cell_1", "key_1", "bulb_1", "ammeter_1"]
+
+
+def test_checks_flags_unknown_node_out_of_bounds_and_broken_link() -> None:
+    broken = copy.deepcopy(_read_sample_dict()["diagram"])
+    broken["parts"][0]["box"] = [-0.1, 0.14, 0.3, 0.2]
+    broken["links"][1]["toId"] = "ghost_node"
+    errors = check_diagram_dict(broken)
+    joined = " | ".join(errors)
+    assert "stay within [0, 1]" in joined
+    assert "unknown part ID" in joined
+    assert "has no matching link" in joined

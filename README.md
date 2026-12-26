@@ -4,7 +4,7 @@ A GHCI 27 Accessible Learning prototype for visually impaired learners in Classe
 
 The goal is a two-part system: prepare **reviewed** interactive Hindi lessons with local AI assistance, and let Android learners use those lesson packs **offline**.
 
-> Current stage: **Step 02 — Accessible Hindi-first learner experience.** API preserved; UI polished with warm-white/navy/teal/amber palette, English switch, skip link, 48px targets, polite status announcements, and stable keyboard focus.
+> Current stage: **Step 03 — Accessible circuit schematic, link-verified navigation, and `backend/checks.py`.** API preserved; textbook single-loop SVG shares one coordinate system with true cell-plate gap, while the semantic HTML list outside the SVG is the primary screen-reader path.
 
 ## Project Structure
 
@@ -12,18 +12,22 @@ The goal is a two-part system: prepare **reviewed** interactive Hindi lessons wi
 SparshSTEM/
 ├── backend/
 │   ├── main.py            # FastAPI routes serving /api/health, /api/packs, /api/packs/{id}
-│   ├── models.py          # Pydantic v2 versioned pack schema and link/traversal validators
+│   ├── models.py          # Pydantic v2 versioned pack schema delegating graph/box checks to checks.py
+│   ├── checks.py          # Reusable checks for ASCII IDs, self-links, duplicates, boxes, nonfinite values, traversals
 │   ├── sample.json        # Original demo single-loop circuit (cell, key, bulb, ammeter)
-│   ├── test_app.py        # Pytest regression suite for API and schema validation
+│   ├── test_app.py        # Pytest regression suite for API, checks.py, and shuffled JSON order
 │   └── requirements.txt   # Pinned direct backend dependencies (Python 3.11)
 ├── frontend/
 │   ├── index.html         # Vite HTML entry loading /main.jsx
 │   ├── vite.config.js     # React plugin and /api proxy to http://127.0.0.1:8000
 │   ├── main.jsx           # React entry point
-│   ├── App.jsx            # Accessible Hindi-first lesson screen with English switch and focus management
+│   ├── App.jsx            # Accessible Hindi-first shell coordinating API loading and Circuit state
+│   ├── Circuit.jsx        # Primary semantic HTML list + synchronized inline SVG with true cell gap
+│   ├── circuitLogic.js    # Pure order-independent graph, topology, navigation, and SVG coordinate math
 │   ├── api.js             # Fetch helpers with clean error handling for /api endpoints
 │   ├── styles.css         # High-contrast ordinary CSS (#F5F7F4, #102F39, #00756F, #F6C765), no remote fonts
 │   ├── a11y.test.js       # Node built-in contrast and accessibility invariant regression tests
+│   ├── circuit.test.js    # Node regression tests for shuffled order, broken links, loop stop, and cell gap
 │   ├── package.json       # Pinned exact React and Vite versions (+ npm test script)
 │   └── package-lock.json  # Commit-ready dependency lockfile
 ├── AGENTS.md              # Permanent engineering, safety, and workflow rules
@@ -175,3 +179,7 @@ Do **not** download model weights or install global Python packages yet. When yo
 - **Boundary focus handling (`pendingFocusRef`)**: If a focused **Previous part** / **Next part** button becomes `disabled` at the first or last part, browsers drop focus to `<body>`. Moving focus to the active part heading (`tabIndex={-1}`) keeps keyboard and screen-reader users anchored in the study area.
 - **Double-ring focus indicator + non-colour state**: Combining a `#102F39` outline with an `#F6C765` outer halo keeps focus visible on light and teal controls alike. Selected parts use `aria-current="step"`, bold borders, and text (`चुना गया` / `Selected`) plus `✓` — never colour alone.
 - **System Devanagari font stack**: Uses preinstalled OS fonts (`Nirmala UI`, `Noto Sans Devanagari`, `Kohinoor Devanagari`, `Lohit Devanagari`, `system-ui`) with generous line spacing (`1.65`) and zero remote font downloads so shared low-end Android devices load quickly offline.
+- **Language-independent ASCII IDs + order-independent routing**: Part and link IDs (`cell_1`, `wire_1`) stay in ASCII regardless of UI language (`hi`/`en`). Both `backend/checks.py` and `frontend/circuitLogic.js` resolve links and traversal via ID maps (`Map` / `dict`) and canonical undirected edge keys (`a::b`), so reordering JSON arrays never alters the learning path.
+- **Primary semantic HTML list + `aria-hidden` SVG**: Marking the decorative schematic `aria-hidden="true"` prevents screen readers from announcing every circuit component twice while the ordered HTML list outside the SVG carries all navigation, connected neighbours, and controls without dragging or mouse input.
+- **Safe unknown-layout fallback**: Arbitrary or damaged graphs are labeled `unknown_layout` instead of being forced into a series-circuit diagram; uncertain links are omitted cleanly.
+- **Visited vs comprehension**: Tracking `visitedIds` records only which parts a learner opened (`देखा गया` / `Visited`), never claiming mastery or understanding.

@@ -1,6 +1,8 @@
-// Accessible Hindi-first learner screen for exploring a validated SparshSTEM lesson pack.
-import { useCallback, useEffect, useRef, useState } from "react";
+// Accessible Hindi-first learner shell coordinating API loading and Circuit navigation.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchPackById, fetchPackList } from "./api.js";
+import Circuit from "./Circuit.jsx";
+import { buildCircuitModel, getStepTransition } from "./circuitLogic.js";
 
 const PROVENANCE_LABELS = {
   hi: {
@@ -36,29 +38,47 @@ const UI_COPY = {
     emptyBody: "API से जवाब मिला, लेकिन दिखाने के लिए कोई पाठ पैक नहीं मिला।",
     retry: "दोबारा प्रयास करें",
     startLesson: "पाठ शुरू करें",
-    overviewHeading: "पाठ परिचय",
     overviewButton: "पाठ परिचय पर लौटें",
-    overviewHint: "नीचे से सीधे किसी भाग को चुनें या पहले भाग से क्रमवार शुरू करें।",
+    overviewHint: "नीचे दी गई सूची से सीधे किसी भाग को चुनें या पहले भाग से क्रमवार शुरू करें।",
     progressLabel: "अध्ययन प्रगति",
     progressNotStarted: (total) => `अभी शुरू नहीं हुआ · कुल ${total} भाग`,
     progressAt: (step, total, name) => `भाग ${step} का ${total} · ${name}`,
-    partPickerLabel: "परिपथ के भाग चुनें",
+    partPickerLabel: "परिपथ के भाग (मुख्य सूची)",
     partSelectedBadge: "चुना गया",
-    connectionsHeading: "तार संयोजन",
-    connectionsAria: "इस भाग से जुड़े तार",
+    partVisitedBadge: "देखा गया",
+    partNotVisitedBadge: "नहीं देखा",
+    visitedSummary: (count, total) => `देखे गए भाग: ${count} / ${total}`,
+    visitedDisclaimer: "यह केवल दिखाता है कि कौन-से भाग खोले गए हैं; यह समझ की पुष्टि नहीं करता।",
+    neighborsHeading: "जुड़े हुए पड़ोसी भाग",
+    noVerifiedNeighbors: "इस भाग के लिए कोई पुष्ट तार जुड़ाव उपलब्ध नहीं है।",
+    connectionsAria: "तार संयोजन द्वारा जुड़े पड़ोसी भाग",
     showExplanation: "व्याख्या दिखाएँ",
     hideExplanation: "व्याख्या छिपाएँ",
+    replayText: "पाठ दोहराएँ",
     previousPart: "पिछला भाग",
     nextPart: "अगला भाग",
+    nextCloseLoop: "अगला भाग (लूप पूरा करें)",
+    nextCloseLoopAria: "अंतिम तार से पहले भाग पर लौटकर लूप पूरा करें",
     boundaryStart: "यह पहला भाग है।",
     boundaryEnd: "यह अंतिम भाग है।",
+    boundaryLoopStopped: "लूप पूरा हो चुका है और यहाँ रोक दिया गया है। किसी भाग पर जाने के लिए सूची, पिछला भाग या पाठ परिचय चुनें।",
+    loopCompleteBadge: "लूप पूरा हुआ",
+    loopCompleteText: (name, wireLabel) =>
+      `लूप पूरा हुआ। ${wireLabel ? `${wireLabel} के रास्ते ` : ""}आप वापस पहले भाग (${name}) पर लौट आए हैं।`,
+    unknownLayoutTitle: "अज्ञात आरेख संरचना",
+    unknownLayoutBody: "अनिश्चित या अपुष्ट संबंध छोड़ दिए गए हैं। इस आरेख को श्रेणी परिपथ नहीं माना गया है।",
+    omittedLinksNote: (count) => `छोड़े गए अपुष्ट संबंध: ${count}`,
+    visualCaption: "परिपथ आरेख (सहायक दृश्य — स्क्रीन रीडर के लिए ऊपर की सूची उपयोग करें)",
     versionLabel: "संस्करण",
     schemaLabel: "स्कीमा",
     announceLang: "इंटरफ़ेस भाषा हिन्दी चुनी गई।",
     announceStart: (step, total, name) => `पाठ शुरू हुआ। भाग ${step} का ${total}: ${name}`,
-    announcePart: (step, total, name) => `भाग ${step} का ${total}: ${name}`,
+    announcePart: (step, total, name, wireLabel) =>
+      `${wireLabel ? `${wireLabel} से होते हुए ` : ""}भाग ${step} का ${total}: ${name}`,
     announceExplanationShown: (text) => `व्याख्या खुल गई। ${text}`,
     announceExplanationHidden: "व्याख्या छिपाई गई।",
+    announceReplay: (name, linksText, explanation) =>
+      `पाठ दोहराया गया। ${name}। ${linksText}। ${explanation}`,
     announceOverview: "पाठ परिचय खुल गया।",
     announceRetrying: "पाठ दोबारा लोड किया जा रहा है।",
     secondaryPackLabel: "English title",
@@ -79,142 +99,55 @@ const UI_COPY = {
     emptyBody: "The API responded, but no lesson packs were found to display.",
     retry: "Retry",
     startLesson: "Start lesson",
-    overviewHeading: "Lesson overview",
     overviewButton: "Back to overview",
-    overviewHint: "Choose any part below or start in order from the first part.",
+    overviewHint: "Choose any part from the list below or start in order from the first part.",
     progressLabel: "Lesson progress",
     progressNotStarted: (total) => `Not started · ${total} parts total`,
     progressAt: (step, total, name) => `Part ${step} of ${total} · ${name}`,
-    partPickerLabel: "Choose circuit part",
+    partPickerLabel: "Circuit parts (primary list)",
     partSelectedBadge: "Selected",
-    connectionsHeading: "Wire connections",
-    connectionsAria: "Wires connected to this part",
+    partVisitedBadge: "Visited",
+    partNotVisitedBadge: "Not visited",
+    visitedSummary: (count, total) => `Visited parts: ${count} of ${total}`,
+    visitedDisclaimer: "This only records which parts were opened, not comprehension.",
+    neighborsHeading: "Connected neighbours",
+    noVerifiedNeighbors: "No verified wire connections are available for this part.",
+    connectionsAria: "Connected neighbours via wire links",
     showExplanation: "Show explanation",
     hideExplanation: "Hide explanation",
+    replayText: "Replay text",
     previousPart: "Previous part",
     nextPart: "Next part",
+    nextCloseLoop: "Next (complete loop)",
+    nextCloseLoopAria: "Return to the first part along the closing wire and complete the loop",
     boundaryStart: "This is the first part.",
     boundaryEnd: "This is the last part.",
+    boundaryLoopStopped: "The loop is complete and navigation has stopped. Choose a part, Previous part, or Back to overview to continue.",
+    loopCompleteBadge: "Loop complete",
+    loopCompleteText: (name, wireLabel) =>
+      `Loop complete. Returned${wireLabel ? ` via ${wireLabel}` : ""} to the first part (${name}).`,
+    unknownLayoutTitle: "Unknown diagram layout",
+    unknownLayoutBody: "Uncertain or unverified relationships are omitted. This layout is not labeled as a series circuit.",
+    omittedLinksNote: (count) => `Omitted unverified links: ${count}`,
+    visualCaption: "Circuit schematic (visual aid — use the semantic list above for screen readers)",
     versionLabel: "Version",
     schemaLabel: "Schema",
     announceLang: "Interface language set to English.",
     announceStart: (step, total, name) => `Lesson started. Part ${step} of ${total}: ${name}`,
-    announcePart: (step, total, name) => `Part ${step} of ${total}: ${name}`,
+    announcePart: (step, total, name, wireLabel) =>
+      `${wireLabel ? `Via ${wireLabel}, ` : ""}Part ${step} of ${total}: ${name}`,
     announceExplanationShown: (text) => `Explanation shown. ${text}`,
     announceExplanationHidden: "Explanation hidden.",
+    announceReplay: (name, linksText, explanation) =>
+      `Replaying text. ${name}. ${linksText}. ${explanation}`,
     announceOverview: "Lesson overview opened.",
     announceRetrying: "Reloading lesson pack.",
     secondaryPackLabel: "Hindi title",
   },
 };
 
-function getCenter(box) {
-  // Normalized [x, y, width, height] scales directly onto the 0..100 SVG viewBox.
-  const [x, y, width, height] = box;
-  return {
-    cx: (x + width / 2) * 100,
-    cy: (y + height / 2) * 100,
-  };
-}
-
-function splitLabelLines(label) {
-  // Splitting two-word Hindi labels keeps Devanagari matras readable inside narrow boxes.
-  const words = label.trim().split(/\s+/);
-  if (words.length <= 1) {
-    return [label];
-  }
-  return [words[0], words.slice(1).join(" ")];
-}
-
 function getPartDisplayName(part, uiLang) {
   return uiLang === "hi" ? part.nameHi : part.nameEn;
-}
-
-function CircuitPreview({ diagram, selectedPartId, uiLang }) {
-  const partsById = new Map(diagram.parts.map((part) => [part.id, part]));
-
-  return (
-    <figure className="diagram-card">
-      <figcaption className="diagram-caption" lang="hi">
-        {diagram.titleHi}
-      </figcaption>
-      <svg
-        className="diagram-svg"
-        viewBox="0 0 100 100"
-        role="img"
-        lang="hi"
-        aria-label={diagram.altHi}
-      >
-        {diagram.links.map((link) => {
-          const fromPart = partsById.get(link.fromId);
-          const toPart = partsById.get(link.toId);
-          if (!fromPart || !toPart) {
-            return null;
-          }
-          const start = getCenter(fromPart.box);
-          const end = getCenter(toPart.box);
-          const isConnected =
-            selectedPartId === link.fromId || selectedPartId === link.toId;
-          return (
-            <line
-              key={link.id}
-              x1={start.cx}
-              y1={start.cy}
-              x2={end.cx}
-              y2={end.cy}
-              className={isConnected ? "wire wire-active" : "wire"}
-            />
-          );
-        })}
-
-        {diagram.parts.map((part) => {
-          const [x, y, width, height] = part.box;
-          const isSelected = part.id === selectedPartId;
-          const center = getCenter(part.box);
-          const lines = splitLabelLines(getPartDisplayName(part, uiLang));
-          const firstLineY = lines.length === 2 ? center.cy - 1.6 : center.cy + 1.4;
-          return (
-            <g key={part.id} aria-hidden="true">
-              <rect
-                x={x * 100}
-                y={y * 100}
-                width={width * 100}
-                height={height * 100}
-                rx="3"
-                className={isSelected ? "part-box part-box-active" : "part-box"}
-              />
-              {isSelected && (
-                <text
-                  x={(x + width) * 100 - 2.6}
-                  y={y * 100 + 4.4}
-                  textAnchor="end"
-                  className="part-check"
-                >
-                  ✓
-                </text>
-              )}
-              <text
-                x={center.cx}
-                y={firstLineY}
-                textAnchor="middle"
-                className={isSelected ? "part-label part-label-active" : "part-label"}
-              >
-                {lines.map((line, index) => (
-                  <tspan
-                    key={`${part.id}-${index}`}
-                    x={center.cx}
-                    dy={index === 0 ? 0 : 4.8}
-                  >
-                    {line}
-                  </tspan>
-                ))}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
-    </figure>
-  );
 }
 
 export default function App() {
@@ -224,6 +157,8 @@ export default function App() {
   const [pack, setPack] = useState(null);
   const [started, setStarted] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
+  const [loopCompleted, setLoopCompleted] = useState(false);
+  const [visitedIds, setVisitedIds] = useState(() => new Set());
   const [showExplanation, setShowExplanation] = useState(false);
   const [reloadCount, setReloadCount] = useState(0);
   const [announcement, setAnnouncement] = useState("");
@@ -231,14 +166,28 @@ export default function App() {
   const partHeadingRef = useRef(null);
   const startButtonRef = useRef(null);
   const pendingFocusRef = useRef(null);
+  const replayTimerRef = useRef(null);
 
   const copy = UI_COPY[uiLang];
 
-  // Keep <html lang> and page title synchronized with the active interface language.
+  // Build validated, order-independent circuit structure once per loaded diagram.
+  const circuitModel = useMemo(
+    () => (pack?.diagram ? buildCircuitModel(pack.diagram) : null),
+    [pack]
+  );
+
   useEffect(() => {
     document.documentElement.lang = uiLang;
     document.title = copy.pageTitle;
   }, [uiLang, copy.pageTitle]);
+
+  useEffect(() => {
+    return () => {
+      if (replayTimerRef.current) {
+        clearTimeout(replayTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -249,6 +198,8 @@ export default function App() {
       setPack(null);
       setStarted(false);
       setStepIndex(0);
+      setLoopCompleted(false);
+      setVisitedIds(new Set());
       setShowExplanation(false);
 
       try {
@@ -293,7 +244,26 @@ export default function App() {
       startButtonRef.current?.focus();
       pendingFocusRef.current = null;
     }
-  }, [started, stepIndex]);
+  }, [started, stepIndex, loopCompleted]);
+
+  function markVisited(partId) {
+    setVisitedIds((prev) => {
+      if (prev.has(partId)) {
+        return prev;
+      }
+      const next = new Set(prev);
+      next.add(partId);
+      return next;
+    });
+  }
+
+  function announceNow(message) {
+    if (replayTimerRef.current) {
+      clearTimeout(replayTimerRef.current);
+      replayTimerRef.current = null;
+    }
+    setAnnouncement(message);
+  }
 
   const handleRetry = useCallback(() => {
     setAnnouncement(UI_COPY[uiLang].announceRetrying);
@@ -305,83 +275,97 @@ export default function App() {
       return;
     }
     setUiLang(nextLang);
-    setAnnouncement(UI_COPY[nextLang].announceLang);
+    announceNow(UI_COPY[nextLang].announceLang);
   }
 
   function handleStart() {
-    if (!pack) {
+    if (!circuitModel || circuitModel.route.length === 0) {
       return;
     }
-    const firstPart = pack.diagram.parts.find(
-      (part) => part.id === pack.diagram.traversal[0]
-    );
+    const firstId = circuitModel.route[0];
+    const firstPart = circuitModel.partsById.get(firstId);
     pendingFocusRef.current = "partHeading";
     setStarted(true);
     setStepIndex(0);
+    setLoopCompleted(false);
     setShowExplanation(false);
+    markVisited(firstId);
     if (firstPart) {
-      setAnnouncement(
-        copy.announceStart(1, pack.diagram.traversal.length, getPartDisplayName(firstPart, uiLang))
+      announceNow(
+        copy.announceStart(1, circuitModel.route.length, getPartDisplayName(firstPart, uiLang))
       );
     }
   }
 
-  function handleSelectPart(targetIndex) {
-    if (!pack) {
+  function handleSelectPartById(partId) {
+    if (!circuitModel) {
       return;
     }
-    const targetId = pack.diagram.traversal[targetIndex];
-    const targetPart = pack.diagram.parts.find((part) => part.id === targetId);
-    if (!targetPart) {
+    const targetIndex = circuitModel.route.indexOf(partId);
+    const targetPart = circuitModel.partsById.get(partId);
+    if (targetIndex < 0 || !targetPart) {
       return;
     }
     if (!started) {
-      // Jumping from overview moves focus into the newly revealed active study heading.
       pendingFocusRef.current = "partHeading";
     }
     setStarted(true);
     setStepIndex(targetIndex);
+    setLoopCompleted(false);
     setShowExplanation(false);
-    setAnnouncement(
+    markVisited(partId);
+    announceNow(
       copy.announcePart(
         targetIndex + 1,
-        pack.diagram.traversal.length,
-        getPartDisplayName(targetPart, uiLang)
+        circuitModel.route.length,
+        getPartDisplayName(targetPart, uiLang),
+        null
       )
     );
   }
 
   function handleMove(delta) {
-    if (!pack) {
+    if (!circuitModel) {
       return;
     }
-    const maxIndex = pack.diagram.traversal.length - 1;
-    const nextIndex = Math.max(0, Math.min(maxIndex, stepIndex + delta));
-    if (nextIndex === stepIndex) {
+    const transition = getStepTransition(circuitModel, stepIndex, loopCompleted, delta);
+    if (!transition.changed) {
       return;
     }
 
-    // If the clicked button becomes disabled at a boundary, shift focus to the part heading
-    // instead of letting the browser drop keyboard focus back to <body>.
-    const hitsBoundary =
-      (delta < 0 && nextIndex === 0) || (delta > 0 && nextIndex === maxIndex);
-    if (hitsBoundary) {
+    const nextId = circuitModel.route[transition.nextIndex];
+    const nextPart = circuitModel.partsById.get(nextId);
+    const willDisableNext =
+      delta > 0 &&
+      (transition.loopCompleted ||
+        (!circuitModel.isClosedLoop && transition.nextIndex === circuitModel.route.length - 1));
+    const willDisablePrev =
+      delta < 0 && !transition.loopCompleted && transition.nextIndex === 0;
+
+    // Move focus to the part heading whenever the pressed button becomes disabled at a boundary.
+    if (willDisableNext || willDisablePrev) {
       pendingFocusRef.current = "partHeading";
     }
 
-    const nextId = pack.diagram.traversal[nextIndex];
-    const nextPart = pack.diagram.parts.find((part) => part.id === nextId);
-    setStepIndex(nextIndex);
-    // Collapse the previous part's text so learners hear the new part name first.
+    setStepIndex(transition.nextIndex);
+    setLoopCompleted(transition.loopCompleted);
     setShowExplanation(false);
+    markVisited(nextId);
+
     if (nextPart) {
-      setAnnouncement(
-        copy.announcePart(
-          nextIndex + 1,
-          pack.diagram.traversal.length,
-          getPartDisplayName(nextPart, uiLang)
-        )
-      );
+      const displayName = getPartDisplayName(nextPart, uiLang);
+      if (transition.loopCompleted) {
+        announceNow(copy.loopCompleteText(displayName, transition.link?.labelHi));
+      } else {
+        announceNow(
+          copy.announcePart(
+            transition.nextIndex + 1,
+            circuitModel.route.length,
+            displayName,
+            transition.link?.labelHi
+          )
+        );
+      }
     }
   }
 
@@ -389,44 +373,56 @@ export default function App() {
     const nextOpen = !showExplanation;
     setShowExplanation(nextOpen);
     if (nextOpen && selectedPart) {
-      setAnnouncement(copy.announceExplanationShown(selectedPart.explanationHi));
+      announceNow(copy.announceExplanationShown(selectedPart.explanationHi));
     } else {
-      setAnnouncement(copy.announceExplanationHidden);
+      announceNow(copy.announceExplanationHidden);
     }
+  }
+
+  function handleReplayText(selectedPart, neighbors) {
+    if (!selectedPart) {
+      return;
+    }
+    setShowExplanation(true);
+    const linksSummary =
+      neighbors.length > 0
+        ? neighbors.map(({ link }) => link.labelHi).join(" ")
+        : copy.noVerifiedNeighbors;
+    const message = copy.announceReplay(
+      getPartDisplayName(selectedPart, uiLang),
+      linksSummary,
+      selectedPart.explanationHi
+    );
+    // Clear then re-apply briefly so screen readers repeat the message even on consecutive clicks.
+    setAnnouncement("");
+    replayTimerRef.current = setTimeout(() => {
+      setAnnouncement(message);
+    }, 40);
   }
 
   function handleReturnToOverview() {
     pendingFocusRef.current = "startButton";
     setStarted(false);
+    setLoopCompleted(false);
     setShowExplanation(false);
-    setAnnouncement(copy.announceOverview);
+    announceNow(copy.announceOverview);
   }
 
-  const traversal = pack?.diagram.traversal ?? [];
-  const partsById = new Map(
-    (pack?.diagram.parts ?? []).map((part) => [part.id, part])
-  );
-  const selectedPartId = started ? traversal[stepIndex] : null;
-  const selectedPart = selectedPartId ? partsById.get(selectedPartId) : null;
-  const connectedLinks = selectedPartId
-    ? pack.diagram.links.filter(
-        (link) => link.fromId === selectedPartId || link.toId === selectedPartId
-      )
-    : [];
+  const route = circuitModel?.route ?? [];
+  const selectedPartId = started ? route[stepIndex] : null;
+  const selectedPart = selectedPartId ? circuitModel?.partsById.get(selectedPartId) : null;
   const provenanceText = pack
     ? PROVENANCE_LABELS[uiLang][pack.provenance] ?? pack.provenance
     : "";
-  const progressText = pack
-    ? started && selectedPart
-      ? copy.progressAt(
-          stepIndex + 1,
-          traversal.length,
-          getPartDisplayName(selectedPart, uiLang)
-        )
-      : copy.progressNotStarted(traversal.length)
+  const progressText = pack && circuitModel
+    ? loopCompleted && selectedPart
+      ? copy.loopCompleteBadge
+      : started && selectedPart
+      ? copy.progressAt(stepIndex + 1, route.length, getPartDisplayName(selectedPart, uiLang))
+      : copy.progressNotStarted(route.length)
     : "";
-  const progressRatio =
-    pack && started ? ((stepIndex + 1) / traversal.length) * 100 : 0;
+  const progressValue = started ? (loopCompleted ? route.length : stepIndex + 1) : 0;
+  const progressRatio = route.length > 0 ? (progressValue / route.length) * 100 : 0;
 
   return (
     <div className="page">
@@ -500,12 +496,9 @@ export default function App() {
           </section>
         )}
 
-        {status === "ready" && pack && (
+        {status === "ready" && pack && circuitModel && (
           <>
-            <section
-              className="chapter-bar"
-              aria-label={copy.chapterMetaLabel}
-            >
+            <section className="chapter-bar" aria-label={copy.chapterMetaLabel}>
               <div className="chapter-top-row">
                 <p className="chapter-line">{copy.chapterLine}</p>
                 <p className="provenance-badge">
@@ -520,10 +513,7 @@ export default function App() {
             </section>
 
             <section className="card hero-card">
-              <h1
-                className="lesson-title"
-                lang={uiLang === "hi" ? "hi" : "en"}
-              >
+              <h1 className="lesson-title" lang={uiLang === "hi" ? "hi" : "en"}>
                 {uiLang === "hi" ? pack.titleHi : pack.titleEn}
               </h1>
               <p
@@ -541,8 +531,8 @@ export default function App() {
                   role="progressbar"
                   aria-label={copy.progressLabel}
                   aria-valuemin={0}
-                  aria-valuemax={traversal.length}
-                  aria-valuenow={started ? stepIndex + 1 : 0}
+                  aria-valuemax={route.length}
+                  aria-valuenow={progressValue}
                   aria-valuetext={progressText}
                 >
                   <div
@@ -570,151 +560,22 @@ export default function App() {
               )}
             </section>
 
-            <nav className="card picker-card" aria-label={copy.partPickerLabel}>
-              <h2 className="section-heading">{copy.partPickerLabel}</h2>
-              <ul className="part-picker-list">
-                {traversal.map((partId, index) => {
-                  const part = partsById.get(partId);
-                  if (!part) {
-                    return null;
-                  }
-                  const isSelected = started && index === stepIndex;
-                  const displayName = getPartDisplayName(part, uiLang);
-                  return (
-                    <li key={part.id}>
-                      <button
-                        type="button"
-                        className={
-                          isSelected ? "picker-btn picker-btn-active" : "picker-btn"
-                        }
-                        aria-current={isSelected ? "step" : undefined}
-                        aria-label={`${index + 1}. ${displayName}${
-                          isSelected ? ` — ${copy.partSelectedBadge}` : ""
-                        }`}
-                        onClick={() => handleSelectPart(index)}
-                      >
-                        <span className="picker-index" aria-hidden="true">
-                          {index + 1}
-                        </span>
-                        <span
-                          className="picker-name"
-                          lang={uiLang === "hi" ? "hi" : "en"}
-                        >
-                          {displayName}
-                        </span>
-                        {isSelected && (
-                          <span className="picker-state">
-                            ✓ {copy.partSelectedBadge}
-                          </span>
-                        )}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </nav>
-
-            {started && selectedPart && (
-              <section
-                className="card study-card"
-                aria-labelledby="active-part-heading"
-              >
-                <div className="study-header">
-                  <p className="step-kicker">
-                    {copy.progressAt(
-                      stepIndex + 1,
-                      traversal.length,
-                      getPartDisplayName(selectedPart, uiLang)
-                    )}
-                  </p>
-                  <button
-                    type="button"
-                    className="btn btn-quiet"
-                    onClick={handleReturnToOverview}
-                  >
-                    {copy.overviewButton}
-                  </button>
-                </div>
-
-                <h2
-                  id="active-part-heading"
-                  ref={partHeadingRef}
-                  tabIndex={-1}
-                  className="part-heading"
-                  lang={uiLang === "hi" ? "hi" : "en"}
-                >
-                  {getPartDisplayName(selectedPart, uiLang)}
-                </h2>
-                <p
-                  className="part-secondary"
-                  lang={uiLang === "hi" ? "en" : "hi"}
-                >
-                  {uiLang === "hi" ? selectedPart.nameEn : selectedPart.nameHi}
-                </p>
-
-                {connectedLinks.length > 0 && (
-                  <div className="connections-box">
-                    <h3 className="subsection-heading">
-                      {copy.connectionsHeading}
-                    </h3>
-                    <ul className="links-list" aria-label={copy.connectionsAria}>
-                      {connectedLinks.map((link) => (
-                        <li key={link.id} lang="hi">
-                          {link.labelHi}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-full"
-                  aria-expanded={showExplanation}
-                  aria-controls="part-explanation"
-                  onClick={() => handleToggleExplanation(selectedPart)}
-                >
-                  {showExplanation ? copy.hideExplanation : copy.showExplanation}
-                </button>
-
-                {showExplanation && (
-                  <p id="part-explanation" className="explanation" lang="hi">
-                    {selectedPart.explanationHi}
-                  </p>
-                )}
-
-                <div className="nav-row">
-                  <button
-                    type="button"
-                    className="btn btn-nav"
-                    onClick={() => handleMove(-1)}
-                    disabled={stepIndex === 0}
-                  >
-                    {copy.previousPart}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-nav"
-                    onClick={() => handleMove(1)}
-                    disabled={stepIndex === traversal.length - 1}
-                  >
-                    {copy.nextPart}
-                  </button>
-                </div>
-
-                {stepIndex === 0 && (
-                  <p className="boundary-note">{copy.boundaryStart}</p>
-                )}
-                {stepIndex === traversal.length - 1 && (
-                  <p className="boundary-note">{copy.boundaryEnd}</p>
-                )}
-              </section>
-            )}
-
-            <CircuitPreview
+            <Circuit
+              model={circuitModel}
               diagram={pack.diagram}
-              selectedPartId={selectedPartId}
+              started={started}
+              stepIndex={stepIndex}
+              loopCompleted={loopCompleted}
+              visitedIds={visitedIds}
+              showExplanation={showExplanation}
               uiLang={uiLang}
+              copy={copy}
+              partHeadingRef={partHeadingRef}
+              onSelectPartId={handleSelectPartById}
+              onMove={handleMove}
+              onToggleExplanation={handleToggleExplanation}
+              onReplayText={handleReplayText}
+              onReturnToOverview={handleReturnToOverview}
             />
 
             <footer className="page-footer">

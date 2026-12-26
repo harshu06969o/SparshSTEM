@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-import math
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from checks import (
+    check_graph_and_traversal,
+    is_finite_number,
+    is_stable_id,
+    validate_normalized_box,
+)
 
 # Reject unexpected keys so typos in lesson pack JSON fail loudly during validation.
 STRICT_CONFIG = ConfigDict(extra="forbid")
@@ -29,9 +35,6 @@ PartKind = Literal[
     "other",
 ]
 
-# Small tolerance avoids rejecting valid unit coordinates due to IEEE-754 rounding.
-BOX_FLOAT_TOLERANCE = 1e-9
-
 
 class DiagramPart(BaseModel):
     model_config = STRICT_CONFIG
@@ -44,21 +47,19 @@ class DiagramPart(BaseModel):
     # Top-left normalized coordinates: [x, y, width, height], each in [0, 1].
     box: tuple[float, float, float, float]
 
+    @field_validator("id")
+    @classmethod
+    def validate_part_id(cls, value: str) -> str:
+        if not is_stable_id(value):
+            raise ValueError(f"Part ID '{value}' must be a language-independent ASCII ID.")
+        return value
+
     @field_validator("box")
     @classmethod
-    def validate_normalized_box(
+    def validate_box(
         cls, value: tuple[float, float, float, float]
     ) -> tuple[float, float, float, float]:
-        x, y, width, height = value
-        if not all(math.isfinite(coord) for coord in value):
-            raise ValueError("Box coordinates must be finite numbers.")
-        if x < 0.0 or y < 0.0 or x > 1.0 or y > 1.0:
-            raise ValueError("Box origin [x, y] must stay within [0, 1].")
-        if width <= 0.0 or height <= 0.0:
-            raise ValueError("Box width and height must be greater than 0.")
-        if x + width > 1.0 + BOX_FLOAT_TOLERANCE or y + height > 1.0 + BOX_FLOAT_TOLERANCE:
-            raise ValueError("Box must stay inside the normalized [0, 1] canvas.")
-        return value
+        return validate_normalized_box(value)
 
 
 class DiagramLink(BaseModel):
@@ -68,6 +69,13 @@ class DiagramLink(BaseModel):
     fromId: str = Field(min_length=1)
     toId: str = Field(min_length=1)
     labelHi: str = Field(min_length=1)
+
+    @field_validator("id", "fromId", "toId")
+    @classmethod
+    def validate_link_ids(cls, value: str) -> str:
+        if not is_stable_id(value):
+            raise ValueError(f"Link reference '{value}' must be a language-independent ASCII ID.")
+        return value
 
     @model_validator(mode="after")
     def reject_self_loop(self) -> DiagramLink:
@@ -86,44 +94,22 @@ class Diagram(BaseModel):
     links: list[DiagramLink]
     traversal: list[str] = Field(min_length=1)
 
+    @field_validator("id")
+    @classmethod
+    def validate_diagram_id(cls, value: str) -> str:
+        if not is_stable_id(value):
+            raise ValueError(f"Diagram ID '{value}' must be a language-independent ASCII ID.")
+        return value
+
     @model_validator(mode="after")
     def validate_graph_and_traversal(self) -> Diagram:
-        part_ids = _ensure_unique_ids([part.id for part in self.parts], "part")
-        _ensure_unique_ids([link.id for link in self.links], "link")
-
-        undirected_edges: set[frozenset[str]] = set()
-        for link in self.links:
-            if link.fromId not in part_ids or link.toId not in part_ids:
-                raise ValueError(
-                    f"Link '{link.id}' references unknown part ID "
-                    f"('{link.fromId}', '{link.toId}')."
-                )
-            edge = frozenset((link.fromId, link.toId))
-            if edge in undirected_edges:
-                raise ValueError(
-                    f"Duplicate undirected link between '{link.fromId}' and '{link.toId}'."
-                )
-            undirected_edges.add(edge)
-
-        traversal_ids = _ensure_unique_ids(self.traversal, "traversal")
-        unknown_in_traversal = traversal_ids - part_ids
-        if unknown_in_traversal:
-            raise ValueError(
-                f"Traversal references unknown part IDs: {sorted(unknown_in_traversal)}."
-            )
-        missing_in_traversal = part_ids - traversal_ids
-        if missing_in_traversal:
-            raise ValueError(
-                f"Traversal must visit every part; missing: {sorted(missing_in_traversal)}."
-            )
-
-        # Every step in the guided order must follow an actual undirected connection.
-        for current_id, next_id in zip(self.traversal, self.traversal[1:]):
-            if frozenset((current_id, next_id)) not in undirected_edges:
-                raise ValueError(
-                    f"Traversal step '{current_id}' -> '{next_id}' has no matching link."
-                )
-
+        errors = check_graph_and_traversal(
+            [part.id for part in self.parts],
+            [(link.id, link.fromId, link.toId) for link in self.links],
+            self.traversal,
+        )
+        if errors:
+            raise ValueError("; ".join(errors))
         return self
 
 
@@ -134,6 +120,16 @@ class GraphSection(BaseModel):
     xLabelHi: str = Field(min_length=1)
     yLabelHi: str = Field(min_length=1)
     points: list[tuple[float, float]] = Field(min_length=1)
+
+    @field_validator("points")
+    @classmethod
+    def validate_finite_points(
+        cls, value: list[tuple[float, float]]
+    ) -> list[tuple[float, float]]:
+        for x, y in value:
+            if not is_finite_number(x) or not is_finite_number(y):
+                raise ValueError("Graph points must contain only finite numbers.")
+        return value
 
 
 class EquationSection(BaseModel):
@@ -208,12 +204,3 @@ class HealthResponse(BaseModel):
 
     status: Literal["ok"]
     packCount: int
-
-
-def _ensure_unique_ids(ids: list[str], label: str) -> set[str]:
-    seen: set[str] = set()
-    for item_id in ids:
-        if item_id in seen:
-            raise ValueError(f"Duplicate {label} ID '{item_id}'.")
-        seen.add(item_id)
-    return seen

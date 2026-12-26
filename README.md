@@ -4,7 +4,7 @@ A GHCI 27 Accessible Learning prototype for visually impaired learners in Classe
 
 The goal is a two-part system: prepare **reviewed** interactive Hindi lessons with local AI assistance, and let Android learners use those lesson packs **offline**.
 
-> Current stage: **Step 04 — Stable non-AI baseline.** Single playback controller (`audio.js`), TalkBack-safe narration toggle, Playwright E2E smoke suite (`6 passed`), backend suite (`12 passed`), frontend unit tests (`12 passed`), and production build all green.
+> Current stage: **Local vision feasibility client added (`backend/ai.py` + `backend/.env.example`).** UI unchanged from the **`STABLE NON-AI BASELINE`**. Live Ollama inference is **blocked** until Ollama is installed and a model is pulled with your consent.
 
 ## Project Structure
 
@@ -14,8 +14,10 @@ SparshSTEM/
 │   ├── main.py            # FastAPI routes serving /api/health, /api/packs, /api/packs/{id}
 │   ├── models.py          # Pydantic v2 versioned pack schema delegating graph/box checks to checks.py
 │   ├── checks.py          # Reusable checks for ASCII IDs, self-links, duplicates, boxes, nonfinite values, traversals
+│   ├── ai.py              # Opt-in loopback-only Ollama vision client & CLI smoke tool (no auto fallback)
+│   ├── .env.example       # Server-side Ollama settings template (no VITE_* secrets, no user base URL)
 │   ├── sample.json        # Original demo single-loop circuit (cell, key, bulb, ammeter)
-│   ├── test_app.py        # Pytest regression suite for API, checks.py, and shuffled JSON order
+│   ├── test_app.py        # Pytest suite for API, checks.py, reordered JSON, and mocked ai.py paths
 │   └── requirements.txt   # Pinned direct backend dependencies (Python 3.11)
 ├── frontend/
 │   ├── index.html         # Vite HTML entry loading /main.jsx
@@ -178,7 +180,24 @@ Do **not** download model weights or install global Python packages yet. When yo
    - Quit Ollama from the Windows system tray if it auto-started.
    - Set user environment variable `OLLAMA_MODELS` to `D:\OllamaModels` (via **Edit environment variables for your account**, or run `[Environment]::SetEnvironmentVariable("OLLAMA_MODELS", "D:\OllamaModels", "User")`), then reopen Ollama from the Start menu.
 
-3. Later, when testing Qwen3-VL on this `15.61 GB` RAM integrated-GPU laptop, prefer smaller quantized tags first (for example `qwen3-vl:2b` ~1.9 GB weights or `qwen3-vl:4b` ~3.3 GB weights) rather than `qwen3-vl:8b` (~6.2 GB weights), and close heavy background apps first. Do not pull weights until the AI stage.
+3. Later, when testing Qwen3-VL on this `15.61 GB` RAM integrated-GPU laptop, prefer smaller quantized tags first (for example `qwen3-vl:2b` ~1.9 GB weights or `qwen3-vl:4b` ~3.3 GB weights) rather than `qwen3-vl:8b` (~6.2 GB weights), and close heavy background apps first. Confirm before pulling weights:
+
+   ```powershell
+   ollama pull qwen3-vl:2b     # ~1.9 GB — recommended constrained-laptop baseline
+   # or:
+   ollama pull qwen3-vl:4b     # ~3.3 GB — optional if >= 6-8 GB RAM is free
+   ollama list                 # confirm installed tag and size
+   ollama --version
+   ```
+
+   Once installed and pulled, run the opt-in CLI smoke check with two distinct local PNG drawings:
+
+   ```powershell
+   cd backend
+   .\.venv\Scripts\python.exe ai.py --image path\to\demo_circuit.png --compare-image path\to\other_diagram.png --model qwen3-vl:2b --enable-live-ai
+   ```
+
+   Schema validity only verifies JSON shape; human scientific comparison against the real drawing is always required.
 
 4. Backend Python `3.11` requires **no global install** because `uv` already has `cpython-3.11.18`. In Stage 1 you will create a project-local environment inside `backend/.venv` (for example `uv venv --python 3.11 backend\.venv`).
 
@@ -206,3 +225,5 @@ Do **not** download model weights or install global Python packages yet. When yo
 - **Single playback controller + cancellation token (`playbackToken`)**: Every `playClip()` or `stop()` increments a counter so late `onend` / `onerror` callbacks from cancelled utterances never overwrite the currently active part clip.
 - **Strict `hi-IN` voice guard & opt-in narration toggle**: App narration defaults to **OFF** so it never talks over Android TalkBack, never auto-plays when switched on, and refuses to read Hindi text with a non-`hi-IN` voice.
 - **Vite proxy trailing slash (`"/api/"`)**: Without the trailing slash, Vite's prefix proxy forwarded `/api.js` to FastAPI (`404`) during dev and E2E runs; `"/api/"` matches only API endpoints while serving `api.js` locally.
+- **Hard loopback binding (no user-supplied model URL)**: `backend/ai.py` pins `http://127.0.0.1:11434/api/chat` in code instead of reading an URL from requests or `.env`, preventing accidental exfiltration of school diagrams to cloud servers.
+- **Schema validity vs scientific interpretation**: Pydantic confirming `VisionModelOutput` only proves the model returned well-formed JSON with valid normalized boxes. It does **not** verify that a cell, key, bulb, or ammeter was correctly identified or wired — human comparison is always required, and `provenance` is hardcoded to `"live_ai_draft"`.

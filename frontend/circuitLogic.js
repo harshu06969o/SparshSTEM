@@ -449,3 +449,329 @@ function buildSampleSchematic(partsById, validLinks) {
     wires,
   };
 }
+
+export function isValidPolyline(polyline) {
+  if (!Array.isArray(polyline) || polyline.length < 2) {
+    return false;
+  }
+  return polyline.every(
+    (pt) =>
+      Array.isArray(pt) &&
+      pt.length === 2 &&
+      typeof pt[0] === "number" &&
+      typeof pt[1] === "number" &&
+      Number.isFinite(pt[0]) &&
+      Number.isFinite(pt[1]) &&
+      pt[0] >= 0 &&
+      pt[0] <= 1 &&
+      pt[1] >= 0 &&
+      pt[1] <= 1
+  );
+}
+
+export function normalizeContentRectPoint(clientX, clientY, rect, computedStyle = null) {
+  // Subtract border and padding so normalized coordinates match the real inner diagram pixels.
+  const borderL = parseFloat(computedStyle?.borderLeftWidth) || 0;
+  const borderR = parseFloat(computedStyle?.borderRightWidth) || 0;
+  const borderT = parseFloat(computedStyle?.borderTopWidth) || 0;
+  const borderB = parseFloat(computedStyle?.borderBottomWidth) || 0;
+  const padL = parseFloat(computedStyle?.paddingLeft) || 0;
+  const padR = parseFloat(computedStyle?.paddingRight) || 0;
+  const padT = parseFloat(computedStyle?.paddingTop) || 0;
+  const padB = parseFloat(computedStyle?.paddingBottom) || 0;
+
+  const contentLeft = rect.left + borderL + padL;
+  const contentTop = rect.top + borderT + padT;
+  const contentWidth = rect.width - borderL - borderR - padL - padR;
+  const contentHeight = rect.height - borderT - borderB - padT - padB;
+  if (!(contentWidth > 0) || !(contentHeight > 0)) {
+    return { x: 0, y: 0, inside: false };
+  }
+
+  const rawX = (clientX - contentLeft) / contentWidth;
+  const rawY = (clientY - contentTop) / contentHeight;
+  const inside = rawX >= 0 && rawX <= 1 && rawY >= 0 && rawY <= 1;
+  return {
+    x: Math.max(0, Math.min(1, rawX)),
+    y: Math.max(0, Math.min(1, rawY)),
+    inside,
+  };
+}
+
+export function describeBoxLocation(box, uiLang = "hi") {
+  if (!isValidNormalizedBox(box)) {
+    return null;
+  }
+  const cx = box[0] + box[2] / 2;
+  const cy = box[1] + box[3] / 2;
+  const vKey = cy < 0.36 ? "top" : cy > 0.64 ? "bottom" : "middle";
+  const hKey = cx < 0.36 ? "left" : cx > 0.64 ? "right" : "center";
+
+  if (uiLang === "hi") {
+    if (vKey === "middle" && hKey === "center") return "मध्य भाग";
+    const vText = vKey === "top" ? "ऊपर" : vKey === "bottom" ? "नीचे" : "मध्य";
+    const hText = hKey === "left" ? "बाएँ" : hKey === "right" ? "दाएँ" : "बीच";
+    return `${vText}-${hText}`;
+  }
+  if (vKey === "middle" && hKey === "center") return "center";
+  return `${vKey}-${hKey}`;
+}
+
+export function describeDirectionBetweenParts(fromPart, toPart, uiLang = "hi") {
+  // Only give a directional hint when both normalized boxes are valid and sufficiently separated.
+  if (!isValidNormalizedBox(fromPart?.box) || !isValidNormalizedBox(toPart?.box)) {
+    return null;
+  }
+  const dx = toPart.box[0] + toPart.box[2] / 2 - (fromPart.box[0] + fromPart.box[2] / 2);
+  const dy = toPart.box[1] + toPart.box[3] / 2 - (fromPart.box[1] + fromPart.box[3] / 2);
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.08) {
+    return null;
+  }
+  const horizontal = Math.abs(dx) >= Math.abs(dy);
+  if (horizontal) {
+    if (uiLang === "hi") return dx > 0 ? "दाईं ओर" : "बाईं ओर";
+    return dx > 0 ? "to the right" : "to the left";
+  }
+  if (uiLang === "hi") return dy > 0 ? "नीचे की ओर" : "ऊपर की ओर";
+  return dy > 0 ? "downward" : "upward";
+}
+
+function pointToSegmentDistance(px, py, ax, ay, bx, by) {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq <= 1e-12) {
+    return Math.hypot(px - ax, py - ay);
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / lenSq));
+  return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+export function hitTestSpatialPoint(model, nx, ny, wireTolerance = 0.035) {
+  if (!model || !Number.isFinite(nx) || !Number.isFinite(ny)) {
+    return null;
+  }
+  const partCandidates = [];
+  for (const part of model.partsById.values()) {
+    if (!isValidNormalizedBox(part.box)) {
+      continue;
+    }
+    const [x, y, w, h] = part.box;
+    if (nx >= x && nx <= x + w && ny >= y && ny <= y + h) {
+      const cx = x + w / 2;
+      const cy = y + h / 2;
+      const priority = typeof part.priority === "number" && Number.isFinite(part.priority) ? part.priority : 0;
+      partCandidates.push({
+        part,
+        priority,
+        centerDist: Math.hypot(nx - cx, ny - cy),
+        area: w * h,
+      });
+    }
+  }
+
+  if (partCandidates.length > 0) {
+    // Resolve overlaps by reviewed priority first, then nearest center, smallest area, and stable ID.
+    partCandidates.sort((a, b) => {
+      if (b.priority !== a.priority) return b.priority - a.priority;
+      if (Math.abs(a.centerDist - b.centerDist) > 1e-9) return a.centerDist - b.centerDist;
+      if (Math.abs(a.area - b.area) > 1e-9) return a.area - b.area;
+      return a.part.id.localeCompare(b.part.id);
+    });
+    return { type: "part", part: partCandidates[0].part, overlapCount: partCandidates.length };
+  }
+
+  // Only trace precise wire paths when a reviewed, approved polyline exists.
+  let bestWire = null;
+  for (const link of model.validLinks ?? []) {
+    if (!link.pathApproved || !isValidPolyline(link.polyline)) {
+      continue;
+    }
+    let minDist = Infinity;
+    for (let i = 0; i < link.polyline.length - 1; i += 1) {
+      const [ax, ay] = link.polyline[i];
+      const [bx, by] = link.polyline[i + 1];
+      minDist = Math.min(minDist, pointToSegmentDistance(nx, ny, ax, ay, bx, by));
+    }
+    if (minDist <= wireTolerance && (!bestWire || minDist < bestWire.distance)) {
+      bestWire = {
+        type: "wire",
+        link,
+        distance: minDist,
+        fromPart: model.partsById.get(link.fromId) ?? null,
+        toPart: model.partsById.get(link.toId) ?? null,
+      };
+    }
+  }
+  return bestWire;
+}
+
+export function getUnexploredPartIds(model, visitedIds) {
+  return (model?.route ?? []).filter((id) => !visitedIds?.has(id));
+}
+
+export function createSpatialEventGuard(throttleMs = 450) {
+  let lastTargetKey = null;
+  let lastAnnouncedAt = -Infinity;
+
+  return {
+    evaluate(targetKey, nowMs) {
+      if (!targetKey) {
+        return { shouldAnnounce: false, shouldVibrate: false, targetKey: null };
+      }
+      if (targetKey === lastTargetKey) {
+        return { shouldAnnounce: false, shouldVibrate: false, targetKey };
+      }
+      if (nowMs - lastAnnouncedAt < throttleMs) {
+        return { shouldAnnounce: false, shouldVibrate: false, targetKey };
+      }
+      lastTargetKey = targetKey;
+      lastAnnouncedAt = nowMs;
+      return { shouldAnnounce: true, shouldVibrate: true, targetKey };
+    },
+    reset() {
+      lastTargetKey = null;
+      lastAnnouncedAt = -Infinity;
+    },
+  };
+}
+
+export function evaluateSeriesSwitchExperiment(model, switchState = "closed") {
+  // Deterministic offline evaluator restricted strictly to validated 1-cell series loops.
+  if (!model || !model.partsById) {
+    return { eligible: false, reason: "broken_graph", usesTeachingVariant: false };
+  }
+  if (model.omittedLinkCount > 0 || model.topology !== "verified_series_loop") {
+    return { eligible: false, reason: "unsupported_topology", usesTeachingVariant: false };
+  }
+
+  const parts = [...model.partsById.values()];
+  const cells = parts.filter((p) => p.kind === "cell");
+  const bulbs = parts.filter((p) => p.kind === "bulb");
+  const switches = parts.filter((p) => p.kind === "switch");
+
+  if (cells.length !== 1 || bulbs.length !== 1) {
+    return { eligible: false, reason: "missing_cell_or_bulb", usesTeachingVariant: false };
+  }
+
+  const cell = cells[0];
+  const bulb = bulbs[0];
+  if (getLinkBetween(model, cell.id, bulb.id)) {
+    // Refuse to simulate a short circuit directly across the cell and bulb.
+    return { eligible: false, reason: "short_circuit_refused", usesTeachingVariant: false };
+  }
+
+  if (switches.length !== 1) {
+    return { eligible: false, reason: "missing_switch", usesTeachingVariant: false };
+  }
+
+  const keyPart = switches[0];
+  const normalizedState = switchState === "open" ? "open" : "closed";
+  const orderedFromCell = rotateRouteToStart(model.route, cell.id);
+  const breakIndex = orderedFromCell.indexOf(keyPart.id);
+
+  if (normalizedState === "open") {
+    const traceUntilBreak =
+      breakIndex >= 0 ? orderedFromCell.slice(0, breakIndex + 1) : [cell.id, keyPart.id];
+    return {
+      eligible: true,
+      reason: null,
+      switchPartId: keyPart.id,
+      cellPartId: cell.id,
+      bulbPartId: bulb.id,
+      switchState: "open",
+      steadyCurrent: "none",
+      lampState: "off",
+      breakPartId: keyPart.id,
+      stoppedAtBreak: true,
+      traceOrder: traceUntilBreak,
+      explanationHi:
+        "कुंजी खुली होने से परिपथ टूट गया है। इस आदर्श श्रेणी लूप में कोई स्थिर विद्युत धारा नहीं बहती, इसलिए बल्ब बुझ जाता है।",
+      explanationEn:
+        "The open key breaks the path. There is no steady current in this ideal series loop, so the bulb goes out.",
+    };
+  }
+
+  return {
+    eligible: true,
+    reason: null,
+    switchPartId: keyPart.id,
+    cellPartId: cell.id,
+    bulbPartId: bulb.id,
+    switchState: "closed",
+    steadyCurrent: "present_qualitative",
+    lampState: "lit",
+    breakPartId: null,
+    stoppedAtBreak: false,
+    traceOrder: orderedFromCell,
+    explanationHi:
+      "बंद कुंजी परिपथ को पूरा करती है, इसलिए इस आदर्श श्रेणी लूप में स्थिर विद्युत धारा बहती है और बल्ब जलता है। (कोई धारा मान काल्पनिक रूप से नहीं दिया गया है।)",
+    explanationEn:
+      "The closed key completes the loop, so a steady current flows in this ideal series circuit and the bulb lights up (qualitative state; no current magnitude invented).",
+  };
+}
+
+function rotateRouteToStart(route, startId) {
+  const idx = route.indexOf(startId);
+  if (idx <= 0) {
+    return [...route];
+  }
+  return [...route.slice(idx), ...route.slice(0, idx)];
+}
+
+export function buildOriginalTeachingVariantPack() {
+  // Explicit separate teaching variant used ONLY when an approved source has no switch.
+  return {
+    id: "sparshstem-teaching-variant-switch-loop",
+    provenance: "original_demo",
+    source: "SparshSTEM original teaching variant (separate from textbook source drawing).",
+    diagram: {
+      id: "diagram-teaching-variant-switch",
+      titleHi: "मूल शिक्षण रूपांतरण (बंद/खुली कुंजी अभ्यास)",
+      altHi: "विद्युत सेल, कुंजी, बल्ब और एमीटर एक श्रेणी लूप में जुड़े हैं।",
+      layoutMode: "simple_series_loop",
+      parts: [
+        {
+          id: "cell_v",
+          kind: "cell",
+          nameHi: "विद्युत सेल",
+          nameEn: "Electric cell",
+          explanationHi: "विभवांतर बनाता है।",
+          box: [0.08, 0.14, 0.3, 0.2],
+        },
+        {
+          id: "key_v",
+          kind: "switch",
+          nameHi: "कुंजी (स्विच)",
+          nameEn: "Key (switch)",
+          explanationHi: "खुलने पर परिपथ टूट जाता है और बंद रहने पर पूरा होता है।",
+          box: [0.62, 0.14, 0.3, 0.2],
+        },
+        {
+          id: "bulb_v",
+          kind: "bulb",
+          nameHi: "विद्युत बल्ब",
+          nameEn: "Electric bulb",
+          explanationHi: "स्थिर धारा गुजरने पर प्रकाश देता है।",
+          box: [0.62, 0.64, 0.3, 0.2],
+        },
+        {
+          id: "ammeter_v",
+          kind: "ammeter",
+          nameHi: "एमीटर",
+          nameEn: "Ammeter",
+          explanationHi: "एमीटर विद्युत धारा मापता है।",
+          box: [0.08, 0.64, 0.3, 0.2],
+        },
+      ],
+      links: [
+        { id: "vw_1", fromId: "cell_v", toId: "key_v", labelHi: "सेल से कुंजी तक" },
+        { id: "vw_2", fromId: "key_v", toId: "bulb_v", labelHi: "कुंजी से बल्ब तक" },
+        { id: "vw_3", fromId: "bulb_v", toId: "ammeter_v", labelHi: "बल्ब से एमीटर तक" },
+        { id: "vw_4", fromId: "ammeter_v", toId: "cell_v", labelHi: "एमीटर से सेल तक" },
+      ],
+      traversal: ["cell_v", "key_v", "bulb_v", "ammeter_v"],
+    },
+  };
+}

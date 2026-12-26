@@ -368,7 +368,7 @@ test("studio draft controls support generate, bypass cache, and failure recovery
   // Explicit recovery opens a previously released lesson with its real provenance badge.
   await page.getByRole("button", { name: "Open previously released lesson" }).click();
   await expect(page.getByRole("heading", { level: 1 })).toContainText("सरल विद्युत परिपथ");
-  await expect(page.locator(".provenance-badge")).toContainText("मूल डेमो");
+  await expect(page.locator(".chapter-bar .provenance-badge")).toContainText("मूल डेमो");
 });
 
 test("human review workspace fixes a faulty link, tracks history, and gates publish", async ({
@@ -541,7 +541,7 @@ test("human review workspace fixes a faulty link, tracks history, and gates publ
 
   await expect(page.getByText(/Saved revision 2/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Publish as reviewed pack" })).toBeDisabled();
-  for (const box of await page.locator('.review-checkbox-row input[type="checkbox"]').all()) {
+  for (const box of await page.locator('.publish-gate-card .review-checkbox-row input[type="checkbox"]').all()) {
     await box.check();
   }
   await expect(page.getByRole("button", { name: "Publish as reviewed pack" })).toBeEnabled();
@@ -686,7 +686,7 @@ test("publishes real cropped draft v1/v2, denies unauthenticated studio access, 
   await page.getByRole("button", { name: /Save revision/ }).click();
   await expect(page.getByText(/Saved revision 2/)).toBeVisible();
 
-  for (const box of await page.locator('.review-checkbox-row input[type="checkbox"]').all()) {
+  for (const box of await page.locator('.publish-gate-card .review-checkbox-row input[type="checkbox"]').all()) {
     await box.check();
   }
   await page.getByRole("button", { name: "Publish as reviewed pack" }).click();
@@ -730,7 +730,7 @@ test("publishes real cropped draft v1/v2, denies unauthenticated studio access, 
     });
 
     await learnerPage.goto(learnerHref);
-    await expect(learnerPage.locator(".provenance-badge")).toContainText("समीक्षित पाठ");
+    await expect(learnerPage.locator(".chapter-bar .provenance-badge")).toContainText("समीक्षित पाठ");
     // Unfamiliar 2-part crop renders authorised raster + semantic overlays, never the 4-part SVG template.
     await expect(learnerPage.locator("svg.diagram-svg")).toHaveCount(0);
     await expect(learnerPage.locator(".draft-overlay-wrap img.studio-crop-img")).toBeVisible();
@@ -760,7 +760,7 @@ test("publishes real cropped draft v1/v2, denies unauthenticated studio access, 
     await page.locator("#part\\:cell_1\\:nameHi").fill("विद्युत सेल v2");
     await page.getByRole("button", { name: /Save revision/ }).click();
     await expect(page.getByText(/Saved revision 4/)).toBeVisible();
-    const checkboxes = await page.locator('.review-checkbox-row input[type="checkbox"]').all();
+    const checkboxes = await page.locator('.publish-gate-card .review-checkbox-row input[type="checkbox"]').all();
     for (let i = 0; i < 4; i += 1) {
       await checkboxes[i].check();
     }
@@ -1021,4 +1021,146 @@ test("plays reviewed Hindi WAV clip without browser speech engine and flags inco
   await page.getByRole("switch", { name: /ऐप वाचन/ }).click();
   await page.getByRole("button", { name: "चलाएँ" }).click();
   await expect(page.getByText(/अभी चल रहा:.*विद्युत सेल/)).toBeVisible();
+});
+
+test("optional spatial mode, Where am I?, no vibration, pointer cancel, and rotation work safely", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "vibrate", {
+      value: undefined,
+      configurable: true,
+    });
+  });
+
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/");
+
+  // Touch-free navigation and Where am I? work while spatial mode stays OFF.
+  await expect(page.getByRole("switch", { name: /स्थानिक मोड/ })).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByRole("switch", { name: /कंपन संकेत/ })).toBeDisabled();
+  await expect(page.getByText(/ब्रेल या वास्तविक स्पर्श आरेख का विकल्प नहीं/)).toBeVisible();
+
+  await page.getByRole("button", { name: "पाठ शुरू करें" }).click();
+  await page.getByRole("button", { name: "मैं कहाँ हूँ?" }).click();
+  await expect(page.locator(".picker-card .audio-active-line")).toContainText("अनदेखे भाग:");
+
+  // Enable optional spatial mode, trigger pointerdown + pointercancel safely, rotate viewport.
+  await page.getByRole("switch", { name: /स्थानिक मोड/ }).click();
+  await expect(page.getByRole("switch", { name: /स्थानिक मोड/ })).toHaveAttribute("aria-checked", "true");
+
+  const surface = page.locator(".spatial-surface-active").first();
+  const box = await surface.boundingBox();
+  expect(box).not.toBeNull();
+  // Dispatch pointer over bottom-left area (ammeter_1) then cancel cleanly.
+  await surface.dispatchEvent("pointerdown", {
+    pointerId: 1,
+    clientX: box.x + box.width * 0.23,
+    clientY: box.y + box.height * 0.74,
+  });
+  await expect(page.getByRole("heading", { level: 2, name: "एमीटर" })).toBeVisible();
+  await surface.dispatchEvent("pointercancel", { pointerId: 1 });
+
+  // Rotate to landscape 800x360 with zero horizontal page scrolling.
+  await page.setViewportSize({ width: 800, height: 360 });
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth
+  );
+  expect(overflow).toBeLessThanOrEqual(0);
+});
+
+test("predict and try switch experiment supports skip, open, trace break, close, reset, and zero audio overlap", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    window.__expSpeech = { cancels: 0, spoken: [] };
+    class MockUtterance {
+      constructor(text) {
+        this.text = text;
+      }
+    }
+    Object.defineProperty(window, "SpeechSynthesisUtterance", {
+      value: MockUtterance,
+      configurable: true,
+    });
+    Object.defineProperty(window, "speechSynthesis", {
+      value: {
+        getVoices: () => [{ name: "Test Hindi", lang: "hi-IN", default: true }],
+        speak: (u) => window.__expSpeech.spoken.push(u.text),
+        cancel: () => {
+          window.__expSpeech.cancels += 1;
+        },
+        pause: () => {},
+        resume: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      configurable: true,
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByText("स्विच खोलने पर बल्ब का क्या होगा?")).toBeVisible();
+
+  // Keyboard-only skip reveals controls and keeps initial qualitative lit state.
+  await page.getByRole("button", { name: "पता नहीं / छोड़ें" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".experiment-lamp-line")).toContainText("जल रहा है");
+  await expect(page.locator("svg.diagram-svg .sym-circle-lit")).toHaveCount(1);
+
+  // Open key: lamp goes off, plug disappears, break line appears, explanation says no steady current.
+  await page.getByRole("button", { name: "कुंजी खोलें" }).click();
+  await expect(page.locator(".experiment-lamp-line")).toContainText("बुझा हुआ है");
+  await expect(page.locator(".experiment-status-box .explanation")).toContainText(
+    "कोई स्थिर विद्युत धारा नहीं बहती"
+  );
+  await expect(page.locator("svg.diagram-svg .sym-key-plug")).toHaveCount(0);
+  await expect(page.locator("svg.diagram-svg .sym-open-break")).toHaveCount(1);
+  await expect(page.locator("svg.diagram-svg .sym-circle-lit")).toHaveCount(0);
+
+  // Trace path stops at the open key break.
+  await page.getByRole("button", { name: "पथ जांचें" }).click();
+  await expect(page.locator(".experiment-status-box .audio-active-line")).toContainText(
+    "खुली कुंजी पर पथ रुक गया"
+  );
+
+  // Opening cancels prior audio (no audio overlap).
+  const cancels = await page.evaluate(() => window.__expSpeech.cancels);
+  expect(cancels).toBeGreaterThanOrEqual(2);
+
+  // Close key lights bulb again, then Reset restores prediction prompt.
+  await page.getByRole("button", { name: "कुंजी बंद करें" }).click();
+  await expect(page.locator(".experiment-lamp-line")).toContainText("जल रहा है");
+  await expect(page.locator("svg.diagram-svg .sym-circle-lit")).toHaveCount(1);
+
+  await page.getByRole("button", { name: "रीसेट करें" }).click();
+  await expect(page.getByRole("button", { name: "बल्ब बुझ जाएगा" })).toBeVisible();
+});
+
+test("sonified V-I graph demonstrates 0.4 A, 2 V readout and trend navigation using buttons alone", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { level: 2, name: /V–I/ })).toBeVisible();
+  await expect(page.locator(".graph-card .provenance-badge")).toContainText("मूल उदाहरण");
+
+  // Silent mode toggle keeps text readout usable without Web Audio tones.
+  await page.getByRole("switch", { name: /मौन मोड/ }).click();
+
+  // Navigate to index 2 (0.4 A, 2 V) strictly via Next point button.
+  await page.getByRole("button", { name: "अगला बिंदु" }).click();
+  await page.getByRole("button", { name: "अगला बिंदु" }).click();
+  await expect(page.locator(".graph-card .audio-active-line")).toContainText("0.4 A");
+  await expect(page.locator(".graph-card .audio-active-line")).toContainText("2 V");
+  await expect(page.locator(".graph-row-active")).toContainText("0.4 A");
+  await expect(page.locator(".graph-row-active")).toContainText("2 V");
+
+  // Replay summary confirms rising trend agrees with table shape.
+  await page.getByRole("button", { name: "सारांश दोहराएँ" }).click();
+  await expect(page.locator(".graph-card .audio-active-line")).toContainText("बढ़ता रुझान");
+
+  // Stop & Previous point work cleanly via buttons alone.
+  await page.getByRole("button", { name: "बंद करें" }).click();
+  await page.getByRole("button", { name: "पिछला बिंदु" }).click();
+  await expect(page.locator(".graph-card .audio-active-line")).toContainText("0.2 A");
 });

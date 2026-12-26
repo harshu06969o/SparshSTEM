@@ -248,8 +248,12 @@ def extract_review_audio_targets(
 
     graph = content.get("graph")
     if isinstance(graph, dict):
+        x_unit = graph.get("xUnitEn") or graph.get("xUnitHi") or ""
+        y_unit = graph.get("yUnitEn") or graph.get("yUnitHi") or ""
+        summary = str(graph.get("summaryHi") or "").strip()
         g_text = normalize_spoken_text(
-            f"{graph.get('titleHi', '')}। {graph.get('xLabelHi', '')} बनाम {graph.get('yLabelHi', '')}।"
+            f"{graph.get('titleHi', '')}। क्षैतिज अक्ष: {graph.get('xLabelHi', '')} {x_unit}, "
+            f"ऊर्ध्वाधर अक्ष: {graph.get('yLabelHi', '')} {y_unit}। {summary}"
         )
         if g_text:
             targets.append(

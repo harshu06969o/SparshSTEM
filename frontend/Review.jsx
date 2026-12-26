@@ -43,6 +43,7 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
   const [publishNote, setPublishNote] = useState("");
   const [newUnresolved, setNewUnresolved] = useState("");
   const [audioData, setAudioData] = useState(null);
+  const [polyDrafts, setPolyDrafts] = useState({});
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
@@ -414,84 +415,7 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
             {parts.map((part) => {
               const [x, y, w, h] = Array.isArray(part.box) ? part.box : [0, 0, 0.1, 0.1];
               const isSelected = part.id === selectedPartId;
-              async function handleLoadAudioTargets() {
-    setBusy(true);
-    setErrorMessage("");
-    try {
-      const data = await fetchAudioTargets(review.draftId, token.trim());
-      setAudioData(data);
-      setStatusMessage(
-        `Loaded ${data.targets.length} audio clip target(s) and ${data.stagedClips.length} staged clip(s).`
-      );
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Could not load audio targets.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleImportClip(clipId, file) {
-    if (!file) {
-      return;
-    }
-    setBusy(true);
-    setErrorMessage("");
-    try {
-      await importHumanAudioClip(review.draftId, clipId, file, actorRole, token.trim());
-      const data = await fetchAudioTargets(review.draftId, token.trim());
-      setAudioData(data);
-      setStatusMessage(`Imported human recording for '${clipId}' (pending pronunciation review).`);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Could not import recording.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleReviewAudioClip(clipRecordId, decision, permitted) {
-    setBusy(true);
-    setErrorMessage("");
-    try {
-      await reviewStagedAudioClip(
-        clipRecordId,
-        { decision, permitted, actorRole, note: `Pronunciation QA: ${decision}` },
-        token.trim()
-      );
-      const data = await fetchAudioTargets(review.draftId, token.trim());
-      setAudioData(data);
-      setStatusMessage(`Marked clip ${clipRecordId} as ${decision}.`);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Could not review clip.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleClonePublishedToDraft(sourceVersion) {
-    if (!review.publication?.packId) {
-      return;
-    }
-    setBusy(true);
-    setErrorMessage("");
-    try {
-      const cloned = await clonePackToDraft(
-        review.publication.packId,
-        { sourceVersion, actorRole },
-        token.trim()
-      );
-      setAudioData(null);
-      applyServerReview(
-        cloned,
-        `Cloned ${review.publication.packId} v${sourceVersion} into draft ${cloned.draftId}. Existing versions stay immutable.`
-      );
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Could not clone published version.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
+              return (
                 <button
                   key={part.id}
                   type="button"
@@ -576,84 +500,7 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
 
           {parts.map((part, idx) => {
             const isSelected = part.id === selectedPartId;
-            async function handleLoadAudioTargets() {
-    setBusy(true);
-    setErrorMessage("");
-    try {
-      const data = await fetchAudioTargets(review.draftId, token.trim());
-      setAudioData(data);
-      setStatusMessage(
-        `Loaded ${data.targets.length} audio clip target(s) and ${data.stagedClips.length} staged clip(s).`
-      );
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Could not load audio targets.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleImportClip(clipId, file) {
-    if (!file) {
-      return;
-    }
-    setBusy(true);
-    setErrorMessage("");
-    try {
-      await importHumanAudioClip(review.draftId, clipId, file, actorRole, token.trim());
-      const data = await fetchAudioTargets(review.draftId, token.trim());
-      setAudioData(data);
-      setStatusMessage(`Imported human recording for '${clipId}' (pending pronunciation review).`);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Could not import recording.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleReviewAudioClip(clipRecordId, decision, permitted) {
-    setBusy(true);
-    setErrorMessage("");
-    try {
-      await reviewStagedAudioClip(
-        clipRecordId,
-        { decision, permitted, actorRole, note: `Pronunciation QA: ${decision}` },
-        token.trim()
-      );
-      const data = await fetchAudioTargets(review.draftId, token.trim());
-      setAudioData(data);
-      setStatusMessage(`Marked clip ${clipRecordId} as ${decision}.`);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Could not review clip.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleClonePublishedToDraft(sourceVersion) {
-    if (!review.publication?.packId) {
-      return;
-    }
-    setBusy(true);
-    setErrorMessage("");
-    try {
-      const cloned = await clonePackToDraft(
-        review.publication.packId,
-        { sourceVersion, actorRole },
-        token.trim()
-      );
-      setAudioData(null);
-      applyServerReview(
-        cloned,
-        `Cloned ${review.publication.packId} v${sourceVersion} into draft ${cloned.draftId}. Existing versions stay immutable.`
-      );
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Could not clone published version.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
+            return (
               <fieldset
                 key={`${part.id}-${idx}`}
                 className={isSelected ? "review-fieldset review-fieldset-active" : "review-fieldset"}
@@ -740,6 +587,26 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
                       />
                     </div>
                   ))}
+                  <div>
+                    <label htmlFor={`part:${part.id}:priority`} className="studio-label">
+                      priority (0–100)
+                    </label>
+                    <input
+                      id={`part:${part.id}:priority`}
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      className="studio-num-input studio-num-full"
+                      value={part.priority ?? 0}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        updatePart(idx, {
+                          priority: Number.isFinite(val) ? Math.max(0, Math.min(100, Math.round(val))) : 0,
+                        });
+                      }}
+                    />
+                  </div>
                 </div>
                 <button type="button" className="btn btn-quiet" onClick={() => removePart(idx)}>
                   Remove part {part.id}
@@ -809,6 +676,103 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
                 value={conn.descriptionHi ?? ""}
                 onChange={(e) => updateConnection(idx, { descriptionHi: e.target.value })}
               />
+              <div className="draft-detail-card">
+                <p className="hint">
+                  Reviewed wire polyline points ({(conn.polyline ?? []).length}):{" "}
+                  {(conn.polyline ?? []).length > 0
+                    ? (conn.polyline ?? []).map(([px, py]) => `(${px}, ${py})`).join(" → ")
+                    : "none (named neighbours only)"}
+                </p>
+                <div className="studio-crop-grid">
+                  <div>
+                    <label htmlFor={`conn:${conn.id}:polyX`} className="studio-label">point x</label>
+                    <input
+                      id={`conn:${conn.id}:polyX`}
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      max="1"
+                      className="studio-num-input studio-num-full"
+                      value={polyDrafts[conn.id]?.x ?? "0.5"}
+                      onChange={(e) =>
+                        setPolyDrafts((prev) => ({
+                          ...prev,
+                          [conn.id]: { x: e.target.value, y: prev[conn.id]?.y ?? "0.5" },
+                        }))
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor={`conn:${conn.id}:polyY`} className="studio-label">point y</label>
+                    <input
+                      id={`conn:${conn.id}:polyY`}
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      max="1"
+                      className="studio-num-input studio-num-full"
+                      value={polyDrafts[conn.id]?.y ?? "0.5"}
+                      onChange={(e) =>
+                        setPolyDrafts((prev) => ({
+                          ...prev,
+                          [conn.id]: { x: prev[conn.id]?.x ?? "0.5", y: e.target.value },
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="studio-inline-row">
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    onClick={() => {
+                      const rawX = Number(polyDrafts[conn.id]?.x ?? 0.5);
+                      const rawY = Number(polyDrafts[conn.id]?.y ?? 0.5);
+                      if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) return;
+                      const nx = Math.max(0, Math.min(1, Math.round(rawX * 1000) / 1000));
+                      const ny = Math.max(0, Math.min(1, Math.round(rawY * 1000) / 1000));
+                      updateConnection(idx, {
+                        polyline: [...(conn.polyline ?? []), [nx, ny]],
+                      });
+                    }}
+                  >
+                    Add point
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={!(conn.polyline?.length > 0)}
+                    onClick={() => {
+                      const next = (conn.polyline ?? []).slice(0, -1);
+                      updateConnection(idx, {
+                        polyline: next.length > 0 ? next : undefined,
+                        pathApproved: next.length >= 2 ? conn.pathApproved : false,
+                      });
+                    }}
+                  >
+                    Undo last point
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={!(conn.polyline?.length > 0)}
+                    onClick={() =>
+                      updateConnection(idx, { polyline: undefined, pathApproved: false })
+                    }
+                  >
+                    Clear path
+                  </button>
+                </div>
+                <label className="review-checkbox-row">
+                  <input
+                    type="checkbox"
+                    disabled={(conn.polyline?.length ?? 0) < 2}
+                    checked={Boolean(conn.pathApproved)}
+                    onChange={(e) => updateConnection(idx, { pathApproved: e.target.checked })}
+                  />
+                  <span>Approve wire path for precise spatial tracing (requires ≥ 2 points).</span>
+                </label>
+              </div>
               <button type="button" className="btn btn-quiet" onClick={() => removeConnection(idx)}>
                 Remove connection {conn.id}
               </button>
@@ -961,7 +925,7 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
             )}
           </div>
 
-          <div className="review-fieldset">
+          <div className="review-fieldset publish-gate-card">
             <h3 className="subsection-heading">Publication Gate (Human Visual Sign-Off)</h3>
             <p className="hint">
               Save pending edits before publishing. Rule checks alone cannot prove visual truth.

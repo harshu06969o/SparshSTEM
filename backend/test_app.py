@@ -1843,3 +1843,63 @@ def test_speech_import_dedup_invalidation_clone_and_incomplete_publish(tmp_path:
         json={"decision": "approved", "permitted": True, "actorRole": "teacher_reviewer"},
     )
     assert reapprove.status_code == 422
+
+
+def test_spatial_priority_and_wire_polyline_validation() -> None:
+    good = copy.deepcopy(_read_sample_dict())
+    good["diagram"]["parts"][0]["priority"] = 10
+    good["diagram"]["links"][0]["polyline"] = [[0.23, 0.24], [0.77, 0.24]]
+    good["diagram"]["links"][0]["pathApproved"] = True
+    validated = LessonPack.model_validate(good)
+    assert validated.diagram.parts[0].priority == 10
+    assert validated.diagram.links[0].pathApproved is True
+
+    # pathApproved without >= 2 points must fail loudly.
+    bad_unbacked = copy.deepcopy(_read_sample_dict())
+    bad_unbacked["diagram"]["links"][0]["pathApproved"] = True
+    with pytest.raises(ValidationError, match="pathApproved"):
+        LessonPack.model_validate(bad_unbacked)
+
+    # Out-of-range polyline point must fail loudly.
+    bad_pt = copy.deepcopy(_read_sample_dict())
+    bad_pt["diagram"]["links"][0]["polyline"] = [[0.1, 0.2], [1.2, 0.2]]
+    with pytest.raises(ValidationError, match="within \\[0, 1\\]"):
+        LessonPack.model_validate(bad_pt)
+
+
+def test_reviewed_vi_graph_schema_shape_agreement_and_qualitative() -> None:
+    sample_with_graph = copy.deepcopy(_read_sample_dict())
+    sample_with_graph["graph"] = {
+        "titleHi": "5 Ω प्रतिरोधक का V–I आरेख",
+        "xLabelHi": "विद्युत धारा (I)",
+        "yLabelHi": "विभवांतर (V)",
+        "xUnitEn": "A",
+        "yUnitEn": "V",
+        "points": [[0, 0], [0.2, 1], [0.4, 2], [0.6, 3]],
+        "slopeDirection": "increasing",
+        "isQualitative": False,
+        "provenance": "original_demo",
+        "summaryHi": "धारा बढ़ने पर विभवांतर बढ़ता है।",
+    }
+    validated = LessonPack.model_validate(sample_with_graph)
+    assert validated.graph is not None
+    assert validated.graph.points[2] == (0.4, 2.0)
+
+    # Disagreement between declared slopeDirection and actual points must fail loudly.
+    mismatch = copy.deepcopy(sample_with_graph)
+    mismatch["graph"]["slopeDirection"] = "decreasing"
+    with pytest.raises(ValidationError, match="disagrees with point shape"):
+        LessonPack.model_validate(mismatch)
+
+    # Qualitative figure allowed with empty points (no guessed values).
+    qualitative = copy.deepcopy(sample_with_graph)
+    qualitative["graph"]["isQualitative"] = True
+    qualitative["graph"]["points"] = []
+    qualitative["graph"]["slopeDirection"] = "unknown"
+    assert LessonPack.model_validate(qualitative).graph.isQualitative is True
+
+    # Non-qualitative empty points must fail.
+    empty_num = copy.deepcopy(sample_with_graph)
+    empty_num["graph"]["points"] = []
+    with pytest.raises(ValidationError, match="at least one verified numeric point"):
+        LessonPack.model_validate(empty_num)

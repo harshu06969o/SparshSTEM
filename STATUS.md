@@ -4,68 +4,63 @@ Last updated: **2026-12-26**
 
 ## Current Stage
 
-**Approved Hindi audio staging, optional Sarvam Bulbul synthesis adapter, clone-to-draft republishing, and honest audio-coverage checks implemented.**
-Backend (`31 passed, 1 skipped`), frontend unit/regression (`14 passed`), Vite production build (`429ms`), and Playwright E2E (`12 passed in 23.5s`, exit `0`) are green. Actual paid Sarvam usage: **`0 characters / ₹0.00`** (no live billable API call invoked). Live Ollama & Marker/Surya remain **`BLOCKED`**.
+**Accessible V–I graph explorer (`Graph.jsx`) with bounded `250–650 Hz` Web Audio sonification, native HTML data table, separate `original_demo` 5 Ω worked example, and backend schema shape checks.**
+Backend (`33 passed, 1 skipped`), frontend unit (`18 passed`), Vite production build (`148ms`), and Playwright E2E (`15 passed in 23.0s`, exit `0`) are all green.
 
 ## Files Created or Updated
 
 ### Backend (`backend/`)
-- `backend/speech.py` — implements stable-ID clip extraction (`overview`, `part_<id>`, `dir_<id>`, `equation`, `graph`, `practice_<id>`), technical-word & unit QA detector (`Ω`, decimals, powers, physics terms, English tokens), real audio container magic-byte validation (`wav`, `mp3`, `ogg`, `flac`, `aac`, `<= 8 MiB`), canonical dedup key (content + voice + language + model + codec + version), dry-run character & approximate INR list-rate estimator (`bulbul:v3` ~`₹3.00`/1k chars, `bulbul:v4-flash` ~`₹2.00`/1k chars), `compute_audio_coverage()` (never claims complete offline narration when any essential clip is missing), and optional server-side Sarvam Bulbul REST client (`POST https://api.sarvam.ai/text-to-speech`, `api-subscription-key`, `language_code: "hi-IN"`, `model`, compatible `speaker`, `output_audio_codec`, decodes `audios[0]` base64, requires `confirm_billable=True`, zero retries on `401`/`402`/`403`, capped retries on transient errors/network loss, zero student data sent).
-- `backend/store.py` — adds private `audio_clips` staging table (`backend/runtime/audio_staging/`), `stage_audio_clip()`, `list_audio_clips_for_draft()`, `find_audio_clip_by_dedup_key()`, `get_existing_audio_dedup_keys()`, `review_staged_audio_clip()`, `get_staged_audio_bytes()`, and `clone_published_pack_to_draft()` (clones immutable `vN` into a new draft linked to `pack_id` so audio updates publish as `v(N+1)` without mutating `v1..vN`). `save_review_revision()` automatically invalidates any staged clip whose phrase `text_hash` changed. `publish_review()` copies only `approved + permitted + hash-matching` clips into `backend/runtime/published/` with `byteLength`, `mediaType`, `sha256`, `clipId`, and `sourceType` plus honest `audioCoverage`.
-- `backend/models.py` — adds optional `byteLength`, `clipId`, `sourceType`, `textHash` on `AssetItem` and optional `audioCoverage` on `LessonPack` (`sample.json` stays unchanged).
-- `backend/main.py` — adds Bearer-protected Studio routes: `GET /api/studio/audio/targets/{draft_id}`, `POST /api/studio/audio/dry-run`, `POST /api/studio/audio/import`, `POST /api/studio/audio/synthesize`, `POST /api/studio/audio/clips/{clip_record_id}/review`, `GET /api/studio/audio/clips/{clip_record_id}/preview`, and `POST /api/studio/packs/{pack_id}/clone-draft`; accepts injectable `tts_synthesizer` for stubbed tests. Requires **no** `SARVAM_API_KEY` at startup.
-- `backend/.env.example` — documents optional backend-only `SARVAM_API_KEY`, `SARVAM_MODEL`, `SARVAM_SPEAKER`, and `SARVAM_CODEC` (never `VITE_*`).
-- `backend/test_app.py` — added 2 tests (total `32`: `31 passed, 1 skipped`): `test_speech_sarvam_contract_errors_and_retries` (missing billing confirm, incompatible speaker, non-`hi-IN` rejection, exact REST schema using `language_code` + `audios[]`, `401`/`402` no retry, network loss capped retries, corrupt audio rejection) and `test_speech_import_dedup_invalidation_clone_and_incomplete_publish` (clone `v1` → import human WAV → auth-gated preview → dedup blocks double-billing → publish `v2` with incomplete `audioCoverage` → edit phrase invalidates staged clip & blocks re-approval `422`).
+- `backend/models.py` — adds `SlopeDirection`, `detect_graph_slope_direction()`, and extends `GraphSection` with `xUnitHi`, `xUnitEn`, `yUnitHi`, `yUnitEn`, `slopeDirection`, `isQualitative`, `provenance` (default `"original_demo"`), `sourceNote`, `summaryHi`, plus `validate_shape_agrees_with_summary()` enforcing numeric points for non-qualitative graphs and rejecting `slopeDirection` mismatches. (`backend/sample.json` remains unchanged with `graph: null`.)
+- `backend/speech.py` — updates `extract_review_audio_targets()` graph clip text to include axis labels, units, and `summaryHi`.
+- `backend/store.py` — includes `"graph": content.get("graph")` in `_build_public_snapshot()` and preserves `graph` in `clone_published_pack_to_draft()`.
+- `backend/test_app.py` — adds `test_reviewed_vi_graph_schema_shape_agreement_and_qualitative`.
 
 ### Frontend (`frontend/`)
-- `frontend/audio.js` — extends `findReviewedAudioAsset()` to match `clipId` / `audio_part_<id>` and adds `getAudioCoverageSummary()` (never claims complete offline narration when essential clips are missing).
-- `frontend/api.js` — adds Bearer-protected `clonePackToDraft`, `fetchAudioTargets`, `importHumanAudioClip`, and `reviewStagedAudioClip`.
-- `frontend/App.jsx` & `frontend/Circuit.jsx` — displays honest `"अधूरा ऑफ़लाइन ऑडियो"` / `"Incomplete offline narration"` notice when essential clips are missing; prefers approved audio without requiring any browser speech engine, then `hi-IN` voice fallback, then always full Hindi transcript.
-- `frontend/Review.jsx` — adds **Audio Clips & Pronunciation Review** section (targets, technical words/units QA list, dry-run char/cost estimate, human recording import, approve & permit / reject controls) and **Clone vN to draft** button inside **Published Immutable Pack**.
-- `frontend/audio.test.js` — added test (total `14`) verifying `clipId` matching and incomplete `audioCoverage` honesty.
-- `frontend/e2e.spec.js` — added Test 12 (total `12`) playing a real generated Hindi WAV clip with `window.speechSynthesis = undefined` and verifying the `"अधूरा ऑफ़लाइन ऑडियो"` banner.
+- `frontend/graphLogic.js` *(new)* — defines sonification bounds (`250–650 Hz`, `450 Hz` midpoint, `0.12` max gain, `0.02s` attack / `0.04s` release, `460 ms` step), `WORKED_5_OHM_EXAMPLE` (`I` horizontal `[0, 0.2, 0.4, 0.6]` A, `V` vertical `[0, 1, 2, 3]` V, `provenance: "original_demo"`), `sanitizeGraphPoints()`, `detectTrendDirection()`, `mapYToFrequencyHz()`, `describeGraphSummary()`, and `formatPointReadout()`.
+- `frontend/Graph.jsx` *(new)* — renders an `aria-hidden` inline SVG alongside a native HTML `<table>`, **Previous point**, **Next point**, **Play trend**, **Stop**, **Replay summary**, **Silent mode** toggle, optional `<input type="range">` slider, lazy user-gesture `AudioContext` with oscillator stop and context close cleanup, unavailable-audio fallback, qualitative/single-point/zero-range/missing handling, and source switcher keeping textbook graphs separate from the `original_demo` 5 Ω worked example.
+- `frontend/App.jsx` — imports and renders `<Graph>` below `<Circuit>`, passing `pack.graph`, `uiLang`, `onStopAudio`, and `onAnnounce`.
+- `frontend/styles.css` — adds `.graph-card`, `.graph-slider-row`, `.graph-figure`, `.graph-svg`, `.graph-axis`, `.graph-line`, `.graph-point*`, `.graph-axis-label`, `.graph-table-wrap`, `.graph-table`, and `.graph-row-active`.
+- `frontend/package.json` — adds `graph.test.js` to the `test` script.
+- `frontend/graph.test.js` *(new)* — tests 5 Ω worked example (`I` horizontal, `V` vertical, `0.4 A / 2 V` readout, `0 -> 250 Hz`, `3 -> 650 Hz`), decreasing, flat/zero-range, single-point, missing/non-finite points, and qualitative summary.
+- `frontend/e2e.spec.js` — adds Test 15 (buttons-only trend navigation and `0.4 A, 2 V` readout) and scopes two existing `.provenance-badge` assertions (Tests 8 and 10) to `.chapter-bar .provenance-badge` so they do not collide with the Graph card's provenance badge.
 
 ### Root Docs
-- `README.md` — updated stage banner, file tree, verified Sarvam REST schema notes, and human-recording fallback documentation (with equivalent labels `human_recording` vs `sarvam_bulbul`).
-- `STATUS.md` — updated with exact test/build results, zero paid usage record, skipped/blocked checks, and next step.
-
-## Paid API Usage Record
-
-- **Sarvam Bulbul calls executed:** `0`
-- **Actual characters billed / INR spent:** `0 characters / ₹0.00` (all tests used stubbed transports and in-memory WAV files).
+- `README.md` — updates stage banner, file tree, and plain-English explanation of `Graph.jsx`, `graphLogic.js`, and `GraphSection`.
+- `STATUS.md` — records exact commands, pass/fail/skipped status, open risks, and next step.
 
 ## Commands Run and Evidence
 
-1. **Pre-change check (`task-720`)**
-   - `pytest -v` → `29 passed, 1 skipped, 1 warning in 16.78s`; `npm test` → `13 pass, 0 fail in 140.61ms`.
-2. **Post-change backend, unit, and build (`task-782`)**
-   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -v` → **`31 passed, 1 skipped, 1 warning in 12.48s`**.
-   - `Set-Location frontend; npm test` → **`14 pass, 0 fail in 121.78ms`**.
-   - `Set-Location frontend; npm run build` → **Pass** (`dist/index.html 0.51 kB`, `dist/assets/index-EFtHRbRx.css 17.55 kB`, `dist/assets/index-DT1YDOiT.js 319.06 kB`, `429ms`).
-3. **Playwright E2E solo (`task-787`)**
-   - `Set-Location frontend; npm run test:e2e` → **`12 passed (23.5s)`**, exit `0`.
+1. **Frontend unit tests (after app edits; unchanged by E2E selector edit)**
+   - `Set-Location frontend; npm test` → **`18 pass, 0 fail in 132.90ms`**.
+2. **Production frontend build (after app edits; unchanged by E2E selector edit)**
+   - `Set-Location frontend; npm run build` → **Pass (`148ms`)**, `dist/assets/index-DNUuakt8.js 358.56 kB`.
+3. **Backend tests (after backend edits)**
+   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -q` → **`33 passed, 1 skipped, 1 warning in 8.54s`**.
+4. **Playwright E2E initial run (before selector fix)**
+   - `Set-Location frontend; npm run test:e2e` → `13 passed, 2 failed (25.0s)` — strict-mode `.provenance-badge` collision in Tests 8 and 10 (`2` elements: `.chapter-bar` + `.graph-card`).
+5. **Playwright E2E re-run (after scoping Tests 8 and 10 to `.chapter-bar .provenance-badge`)**
+   - `Set-Location frontend; npm run test:e2e` → **`15 passed (23.0s)`**, exit `0`.
 
 ## Verification Status
 
 | Check | Status | Reason / Evidence |
 | --- | --- | --- |
-| Backend tests (`pytest -v`) | **Pass** | `31 passed, 1 skipped, 1 warning in 12.48s` — Sarvam REST contract, `401`/`402`/network retries, bad audio bytes, human WAV import, dedup, clone-to-draft, incomplete `audioCoverage`, phrase-change invalidation. |
-| Opt-in live Ollama smoke | **Skipped** | `RUN_LIVE_AI_SMOKE=1` not set; Ollama not installed locally. |
-| Live billable Sarvam Bulbul synthesis | **Skipped / Not Authorized** | No `SARVAM_API_KEY` set and no explicit billable approval given (`0 chars / ₹0.00`). |
-| Real Marker + Surya Hindi OCR comparison | **Blocked / Untested** | Optional `marker-pdf` / `surya-ocr` not installed (`C:` has only `6.08 GB` free; awaiting approval for `D:`). |
-| Frontend unit/regression (`npm test`) | **Pass** | `14 pass, 0 fail in 121.78ms`. |
-| Production build (`npm run build`) | **Pass** | Built cleanly in `429ms` into `frontend/dist/`. |
-| Playwright E2E (`npm run test:e2e`) | **Pass** | `12 passed (23.5s)`, exit `0` — real WAV playback with `speechSynthesis = undefined` + incomplete offline narration notice. |
-| Physical Android TalkBack check | **Skipped** | No physical Android device attached in this environment. |
+| Backend tests (`pytest -q`) | **Pass** | `33 passed, 1 skipped, 1 warning in 8.54s` (opt-in live Ollama smoke skipped; Starlette `httpx` deprecation warning persists). |
+| Frontend unit/regression (`npm test`) | **Pass** | `18 pass, 0 fail in 132.90ms` — includes 5 Ω `0.4 A / 2 V`, increasing/decreasing/flat/single-point/missing/qualitative, and `250–650 Hz` pitch bounds. |
+| Production build (`npm run build`) | **Pass** | Built cleanly in `148ms` into `frontend/dist/`. |
+| Playwright E2E (`npm run test:e2e`) | **Pass** | `15 passed (23.0s)`, exit `0` — all prior tests plus Test 15 buttons-only V–I readout & trend check. |
+| Audible Web Audio listening check | **Skipped** | Automated headless Chromium checks DOM/readouts; subjective pitch comfort (`250–650 Hz`) and gain cap need a quick manual listen. |
+| Opt-in live Ollama / Marker+Surya / paid Sarvam | **Skipped / Blocked** | Carried over (`C:` `6.08 GB` free; Ollama & Marker/Surya uninstalled; Sarvam key unset; `0 chars / ₹0.00` spent). |
+| Physical Android TalkBack field comparison | **Skipped** | No physical Android device attached in this environment. |
 
 ## Open Risks
 
-- **No real human-recorded Hindi narration clips imported yet**: Human-recording pipeline is verified with valid silent PCM WAV test files; real voice recordings should be imported and reviewed for pronunciation of `Ω`, decimals, powers, and Hindi physics terms before learner release.
-- **Sarvam pricing & terms can change**: Published pay-as-you-go rates (`₹3.00`/`₹2.00` per 1k chars) are used only as approximate dry-run estimates.
-- **Tight `C:` disk space (`6.08 GB` free)**, **Ollama**, and **Marker/Surya** blockers remain carried over.
-- **Starlette `1.11.2` deprecation warning on `httpx`**: Carried over.
+- **Audible pitch & volume check pending**: Verify `Play trend` and `Stop` with real speakers/headphones to confirm `250–650 Hz` tones sound gentle and stop cleanly.
+- **No physical Android TalkBack testing yet**: Desktop Chromium checks passed; real TalkBack focus order and announcements on a low-end phone remain untested.
+- **Uncommitted edits in working tree**: Changes across the latest three stages (spatial mode, switch experiment, and V–I graph) are currently uncommitted (nothing auto-committed).
+- **Carried-over environment blockers**: `C:` free space (`6.08 GB`), Ollama uninstalled, Marker/Surya uninstalled, Sarvam key unset, Starlette `httpx` deprecation warning.
 
 ## Next Step
 
-1. Record or import real Hindi narration clips for `overview` and each part in **Review → Audio Clips & Pronunciation Review**, approve/permit each clip, publish a new version via **Clone vN to draft**, and verify playback with `speechSynthesis` disabled.
-2. Share your next prompt when ready (or approve installing Ollama / Marker on `D:` / setting `SARVAM_API_KEY` if you want live synthesis).
+1. Open the running app (`http://127.0.0.1:5173`), scroll to the **5 Ω V–I graph** card, step to **0.4 A, 2 V** using **Next point** alone, listen with **Play trend** / **Stop**, toggle **Silent mode**, and check **Replay summary**.
+2. Share your next prompt when ready.

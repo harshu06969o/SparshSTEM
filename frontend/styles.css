@@ -1230,6 +1230,174 @@ body {
   gap: 0.75rem;
 }
 
+.spatial-controls-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+/* Scope touch-action strictly to the opt-in spatial diagram surface (never global). */
+.spatial-surface-active {
+  touch-action: none;
+  border-radius: 10px;
+  outline: 2px dashed var(--teal);
+  outline-offset: 2px;
+}
+
+.spatial-polyline-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.approved-wire-path {
+  fill: none;
+  stroke: var(--teal);
+  stroke-width: 1.6;
+  stroke-dasharray: 3 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.wire-broken {
+  stroke: var(--muted);
+  stroke-width: 2.2;
+  stroke-dasharray: 4 7;
+  opacity: 0.7;
+}
+
+.sym-open-break {
+  stroke: var(--error-border);
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+
+.sym-circle-lit {
+  fill: var(--amber);
+  stroke: var(--navy);
+  stroke-width: 3;
+}
+
+.sym-bulb-rays line {
+  stroke: var(--navy);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+
+.experiment-card,
+.experiment-body,
+.experiment-status-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.experiment-prompt {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 800;
+  color: var(--navy);
+}
+
+.experiment-lamp-line {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border: 2px solid var(--navy);
+  border-radius: 8px;
+  background: var(--amber-soft);
+  color: var(--navy);
+}
+
+.graph-card,
+.graph-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.graph-figure {
+  margin: 0;
+}
+
+.graph-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--bg);
+  border: 1.5px solid var(--navy);
+  border-radius: 8px;
+}
+
+.graph-axis {
+  stroke: var(--navy);
+  stroke-width: 2;
+}
+
+.graph-line {
+  fill: none;
+  stroke: var(--teal);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.graph-point {
+  fill: var(--navy);
+}
+
+.graph-point-active {
+  fill: var(--amber);
+  stroke: var(--navy);
+  stroke-width: 2;
+}
+
+.graph-point-ring {
+  fill: none;
+  stroke: var(--teal);
+  stroke-width: 2.5;
+}
+
+.graph-axis-label {
+  fill: var(--navy);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.graph-table-wrap {
+  overflow-x: auto;
+}
+
+.graph-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92rem;
+}
+
+.graph-table caption {
+  text-align: left;
+  font-weight: 700;
+  margin-bottom: 0.4rem;
+  color: var(--navy);
+}
+
+.graph-table th,
+.graph-table td {
+  padding: 0.5rem 0.625rem;
+  border: 1.5px solid var(--border-subtle);
+  text-align: left;
+}
+
+.graph-table thead th {
+  background: var(--bg);
+  color: var(--navy);
+}
+
+.graph-row-active {
+  background: var(--amber-soft);
+  font-weight: 700;
+}
+
 /* Double-ring focus indicator stays visible on warm white, white, and teal surfaces. */
 .btn:focus-visible,
 .lang-btn:focus-visible,

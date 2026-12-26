@@ -9,6 +9,7 @@ import {
 import { createAudioController, findReviewedAudioAsset } from "./audio.js";
 import Circuit from "./Circuit.jsx";
 import { buildCircuitModel, getStepTransition } from "./circuitLogic.js";
+import Graph from "./Graph.jsx";
 import Studio from "./Studio.jsx";
 
 const INITIAL_AUDIO_STATE = {
@@ -129,6 +130,20 @@ const UI_COPY = {
     audioIncompleteNotice: (missing) =>
       `अधूरा ऑफ़लाइन ऑडियो: ${missing} आवश्यक क्लिप उपलब्ध नहीं हैं। पूरा हिन्दी पाठ नीचे उपलब्ध है।`,
     audioCompleteNotice: "सभी आवश्यक समीक्षित ऑफ़लाइन ऑडियो क्लिप उपलब्ध हैं।",
+    spatialSectionTitle: "वैकल्पिक स्थानिक अन्वेषण",
+    spatialToggleOn: "✓ स्थानिक मोड: चालू",
+    spatialToggleOff: "○ स्थानिक मोड: बंद",
+    spatialHonestyNote: "यह केवल वैकल्पिक ऑडियो/कंपन मार्गदर्शक है; यह ब्रेल या वास्तविक स्पर्श आरेख का विकल्प नहीं है। TalkBack या पेज स्क्रॉल हमेशा सामान्य रूप से काम करते हैं।",
+    vibrationToggleOn: "✓ कंपन संकेत: चालू",
+    vibrationToggleOff: "○ कंपन संकेत: बंद",
+    vibrationUnsupported: "इस डिवाइस या ब्राउज़र पर कंपन (Vibration API) उपलब्ध नहीं है। टेक्स्ट और ऑडियो विकल्प हमेशा उपलब्ध हैं।",
+    whereAmI: "मैं कहाँ हूँ?",
+    unexploredHeading: "अनदेखे भाग",
+    allPartsExplored: "सभी भाग खोले जा चुके हैं।",
+    locationPrefix: "स्थान",
+    directionPrefix: "दिशा संकेत",
+    spatialReadoutIdle: "स्थानिक मोड चालू है। किसी भाग पर उँगली रखें या पॉइंटर ले जाएँ (या ऊपर की सूची का उपयोग करें)।",
+    spatialWireLabel: "समीक्षित तार मार्ग",
     audioSourceSpeech: (name) => `अस्थायी ब्राउज़र आवाज़ (hi-IN): ${name || "हिन्दी"}`,
     audioMissingEngine: "इस डिवाइस पर ब्राउज़र आवाज़ इंजन उपलब्ध नहीं है। पूरा हिन्दी पाठ नीचे उपलब्ध है।",
     audioNoVoices: "अभी कोई hi-IN आवाज़ लोड नहीं हुई है। पूरा हिन्दी पाठ नीचे उपलब्ध है।",
@@ -235,6 +250,20 @@ const UI_COPY = {
     audioIncompleteNotice: (missing) =>
       `Incomplete offline narration: ${missing} essential clip(s) missing. Full Hindi transcript remains available below.`,
     audioCompleteNotice: "All essential reviewed offline narration clips are present.",
+    spatialSectionTitle: "Optional spatial exploration",
+    spatialToggleOn: "✓ Spatial mode: On",
+    spatialToggleOff: "○ Spatial mode: Off",
+    spatialHonestyNote: "Optional spatial audio/vibration aid only; it does not simulate Braille or claim tactile equivalence. TalkBack gestures, zoom, and normal page scrolling remain untouched.",
+    vibrationToggleOn: "✓ Vibration cue: On",
+    vibrationToggleOff: "○ Vibration cue: Off",
+    vibrationUnsupported: "Vibration API is not available on this device/browser. Text and audio alternatives stay available.",
+    whereAmI: "Where am I?",
+    unexploredHeading: "Unexplored parts",
+    allPartsExplored: "Every part has been opened.",
+    locationPrefix: "Location",
+    directionPrefix: "Direction hint",
+    spatialReadoutIdle: "Spatial mode is on. Touch or move over a component inside the diagram (or use the list above).",
+    spatialWireLabel: "Reviewed wire path",
     audioSourceSpeech: (name) => `Temporary browser voice (hi-IN): ${name || "Hindi"}`,
     audioMissingEngine: "No browser speech engine is available on this device. The full Hindi transcript remains available below.",
     audioNoVoices: "No hi-IN voice is loaded yet. The full Hindi transcript remains available below.",
@@ -932,6 +961,18 @@ export default function App() {
               onAudioStop={handleAudioStop}
               onAudioReplay={handleAudioReplay}
               onAudioRateChange={handleAudioRateChange}
+              onAnnounce={announceNow}
+              onStopAudio={() => audioRef.current?.stop("experiment_change")}
+              onSpeakText={(clipId, text) =>
+                audioRef.current?.playClip({ clipId, audioAsset: null, text })
+              }
+            />
+
+            <Graph
+              packGraph={pack.graph}
+              uiLang={uiLang}
+              onStopAudio={() => audioRef.current?.stop("graph_change")}
+              onAnnounce={announceNow}
             />
 
             <footer className="page-footer">

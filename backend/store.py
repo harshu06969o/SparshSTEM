@@ -653,21 +653,50 @@ def _build_public_snapshot(
             "nameEn": str(p["nameEn"]).strip(),
             "explanationHi": str(p["inferredPurposeHi"]).strip(),
             "box": [float(c) for c in p["box"]],
+            "priority": (
+                int(p["priority"])
+                if isinstance(p.get("priority"), (int, float))
+                and not isinstance(p.get("priority"), bool)
+                and 0 <= int(p["priority"]) <= 100
+                else None
+            ),
         }
         for p in parts
     ]
-    public_links = [
-        {
-            "id": str(conn["id"]).strip(),
-            "fromId": str(conn["fromId"]).strip(),
-            "toId": str(conn["toId"]).strip(),
-            "labelHi": (
-                str(conn.get("descriptionHi") or "").strip()
-                or f"{part_names_hi.get(str(conn['fromId']), '')} से {part_names_hi.get(str(conn['toId']), '')} तक"
-            ),
-        }
-        for conn in connections
-    ]
+    public_links = []
+    for conn in connections:
+        raw_poly = conn.get("polyline")
+        valid_poly = None
+        if isinstance(raw_poly, list) and len(raw_poly) >= 2:
+            cleaned_pts = []
+            ok_poly = True
+            for pt in raw_poly:
+                if (
+                    isinstance(pt, (list, tuple))
+                    and len(pt) == 2
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in pt)
+                    and 0.0 <= float(pt[0]) <= 1.0
+                    and 0.0 <= float(pt[1]) <= 1.0
+                ):
+                    cleaned_pts.append([float(pt[0]), float(pt[1])])
+                else:
+                    ok_poly = False
+                    break
+            if ok_poly:
+                valid_poly = cleaned_pts
+        public_links.append(
+            {
+                "id": str(conn["id"]).strip(),
+                "fromId": str(conn["fromId"]).strip(),
+                "toId": str(conn["toId"]).strip(),
+                "labelHi": (
+                    str(conn.get("descriptionHi") or "").strip()
+                    or f"{part_names_hi.get(str(conn['fromId']), '')} से {part_names_hi.get(str(conn['toId']), '')} तक"
+                ),
+                "polyline": valid_poly,
+                "pathApproved": bool(conn.get("pathApproved") and valid_poly is not None),
+            }
+        )
 
     ref_parts = [f"Chapter: {chapter}"]
     if source_page is not None:
@@ -807,7 +836,7 @@ def _build_public_snapshot(
                 "links": public_links,
                 "traversal": traversal,
             },
-            "graph": None,
+            "graph": content.get("graph"),
             "equation": None,
             "practice": None,
             "evidence": evidence,
@@ -1986,6 +2015,7 @@ def clone_published_pack_to_draft(
                 "observedAppearance": f"Cloned from reviewed {pack_id} v{actual_ver}.",
                 "inferredPurposeHi": p.explanationHi,
                 "box": list(p.box),
+                **({"priority": p.priority} if p.priority is not None else {}),
                 "evidenceRefs": [f"clone:{pack_id}:v{actual_ver}"],
             }
             for p in pack.diagram.parts
@@ -1996,12 +2026,15 @@ def clone_published_pack_to_draft(
                 "fromId": link.fromId,
                 "toId": link.toId,
                 "descriptionHi": link.labelHi,
+                **({"polyline": [list(pt) for pt in link.polyline]} if link.polyline else {}),
+                **({"pathApproved": True} if link.pathApproved else {}),
                 "certainty": "observed",
                 "evidenceRefs": [f"clone:{pack_id}:v{actual_ver}"],
             }
             for link in pack.diagram.links
         ],
         "unresolvedItems": [],
+        **({"graph": pack.graph.model_dump()} if pack.graph is not None else {}),
     }
     return create_review_draft(
         draft_id=clone_id,

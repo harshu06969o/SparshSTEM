@@ -4,6 +4,7 @@ import { fetchPackById, fetchPackList } from "./api.js";
 import { createAudioController, findReviewedAudioAsset } from "./audio.js";
 import Circuit from "./Circuit.jsx";
 import { buildCircuitModel, getStepTransition } from "./circuitLogic.js";
+import Studio from "./Studio.jsx";
 
 const INITIAL_AUDIO_STATE = {
   mode: "idle",
@@ -228,6 +229,9 @@ export default function App() {
   const [reloadCount, setReloadCount] = useState(0);
   const [announcement, setAnnouncement] = useState("");
   const [audioState, setAudioState] = useState(INITIAL_AUDIO_STATE);
+  const [viewMode, setViewMode] = useState(() =>
+    typeof window !== "undefined" && window.location.hash === "#studio" ? "studio" : "lesson"
+  );
 
   const partHeadingRef = useRef(null);
   const startButtonRef = useRef(null);
@@ -539,6 +543,21 @@ export default function App() {
     audioRef.current?.setRate(nextRate);
   }
 
+  function handleOpenStudio() {
+    audioRef.current?.stop("view_change");
+    setViewMode("studio");
+    if (typeof window !== "undefined") {
+      window.location.hash = "studio";
+    }
+  }
+
+  function handleBackToLesson() {
+    setViewMode("lesson");
+    if (typeof window !== "undefined") {
+      window.location.hash = "";
+    }
+  }
+
   const route = circuitModel?.route ?? [];
   const selectedPartId = started ? route[stepIndex] : null;
   const selectedPart = selectedPartId ? circuitModel?.partsById.get(selectedPartId) : null;
@@ -598,7 +617,10 @@ export default function App() {
         </div>
       </header>
 
-      <main id="main-content" tabIndex={-1} className="study-main">
+      {viewMode === "studio" ? (
+        <Studio onBackToLesson={handleBackToLesson} />
+      ) : (
+        <main id="main-content" tabIndex={-1} className="study-main">
         {status === "loading" && (
           <section className="card state-card" aria-busy="true">
             <h1>{copy.loadingTitle}</h1>
@@ -723,10 +745,18 @@ export default function App() {
                 {copy.versionLabel} <span lang="en">{pack.version}</span> ·{" "}
                 {copy.schemaLabel} <span lang="en">{pack.schemaVersion}</span>
               </p>
+              <button
+                type="button"
+                className="btn btn-quiet footer-studio-btn"
+                onClick={handleOpenStudio}
+              >
+                {uiLang === "hi" ? "शिक्षक स्टूडियो" : "Teacher Studio"}
+              </button>
             </footer>
           </>
         )}
-      </main>
+        </main>
+      )}
     </div>
   );
 }

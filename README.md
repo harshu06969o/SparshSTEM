@@ -4,29 +4,31 @@ A GHCI 27 Accessible Learning prototype for visually impaired learners in Classe
 
 The goal is a two-part system: prepare **reviewed** interactive Hindi lessons with local AI assistance, and let Android learners use those lesson packs **offline**.
 
-> Current stage: **Local vision feasibility client added (`backend/ai.py` + `backend/.env.example`).** UI unchanged from the **`STABLE NON-AI BASELINE`**. Live Ollama inference is **blocked** until Ollama is installed and a model is pulled with your consent.
+> Current stage: **Teacher PDF Studio added (`backend/pdf.py`, auth-gated `/api/studio` routes, `frontend/Studio.jsx`).** Disabled by default; backend (`19 passed`), frontend unit (`12 passed`), production build (`Pass`), and Playwright E2E (`7 passed`) all green. Live Ollama inference remains blocked until Ollama is installed.
 
 ## Project Structure
 
 ```text
 SparshSTEM/
 ├── backend/
-│   ├── main.py            # FastAPI routes serving /api/health, /api/packs, /api/packs/{id}
+│   ├── main.py            # FastAPI routes for /api/health, /api/packs, and opt-in auth-gated /api/studio
 │   ├── models.py          # Pydantic v2 versioned pack schema delegating graph/box checks to checks.py
 │   ├── checks.py          # Reusable checks for ASCII IDs, self-links, duplicates, boxes, nonfinite values, traversals
+│   ├── pdf.py             # Bounded isolated pypdfium2 worker, TTL runtime storage, render/crop, OCR honesty check
 │   ├── ai.py              # Opt-in loopback-only Ollama vision client & CLI smoke tool (no auto fallback)
-│   ├── .env.example       # Server-side Ollama settings template (no VITE_* secrets, no user base URL)
+│   ├── .env.example       # Server-side Ollama & Studio settings template (no VITE_* secrets)
 │   ├── sample.json        # Original demo single-loop circuit (cell, key, bulb, ammeter)
-│   ├── test_app.py        # Pytest suite for API, checks.py, reordered JSON, and mocked ai.py paths
+│   ├── test_app.py        # Pytest suite for API, checks.py, mocked ai.py, and real Studio PDF worker tests
 │   └── requirements.txt   # Pinned direct backend dependencies (Python 3.11)
 ├── frontend/
 │   ├── index.html         # Vite HTML entry loading /main.jsx
-│   ├── vite.config.js     # React plugin and /api proxy to http://127.0.0.1:8000
+│   ├── vite.config.js     # React plugin and /api/ proxy to http://127.0.0.1:8000
 │   ├── main.jsx           # React entry point
-│   ├── App.jsx            # Accessible Hindi-first shell coordinating API loading and Circuit state
+│   ├── App.jsx            # Accessible Hindi-first shell coordinating lesson view, audio, and Studio link
+│   ├── Studio.jsx         # Separate local teacher workspace (memory-only token, PDF crop, text review)
 │   ├── Circuit.jsx        # Primary semantic HTML list + synchronized inline SVG with true cell gap
 │   ├── circuitLogic.js    # Pure order-independent graph, topology, navigation, and SVG coordinate math
-│   ├── api.js             # Fetch helpers with clean error handling for /api endpoints
+│   ├── api.js             # Fetch helpers for public /api/packs and Bearer-protected /api/studio routes
 │   ├── styles.css         # High-contrast ordinary CSS (#F5F7F4, #102F39, #00756F, #F6C765), no remote fonts
 │   ├── a11y.test.js       # Node built-in contrast and accessibility invariant regression tests
 │   ├── circuit.test.js    # Node regression tests for shuffled order, broken links, loop stop, and cell gap
@@ -76,6 +78,20 @@ Once the backend virtual environment is active, you can also run simply:
 ```bash
 python -m uvicorn main:app --reload
 ```
+
+#### Optional Local Teacher Studio (Disabled by Default)
+
+`/api/studio/*` routes are **not registered** unless you opt in on your trusted loopback machine (`127.0.0.1`) with a strong server-side secret (`>= 24` chars). This local bearer token is **not** full school authentication:
+
+```powershell
+# PowerShell: generate a session token and launch FastAPI with Studio enabled
+$env:STUDIO_ENABLED="1"
+$env:STUDIO_TOKEN=(.\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))")
+Write-Host "Copy this local token into Teacher Studio (do not commit or share): $env:STUDIO_TOKEN"
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+Open `http://127.0.0.1:5173`, click **शिक्षक स्टूडियो** in the footer, paste the token into session memory, and select your own locally downloaded copy of the official NCERT Class 10 Hindi *Vidyut* PDF (`https://www.ncert.nic.in/textbook/pdf/jhsc111.pdf` — SparshSTEM never redistributes NCERT PDFs).
 
 The API listens on `http://127.0.0.1:8000`:
 - `GET /api/health` — returns `{"status": "ok", "packCount": 1}`
@@ -227,3 +243,7 @@ Do **not** download model weights or install global Python packages yet. When yo
 - **Vite proxy trailing slash (`"/api/"`)**: Without the trailing slash, Vite's prefix proxy forwarded `/api.js` to FastAPI (`404`) during dev and E2E runs; `"/api/"` matches only API endpoints while serving `api.js` locally.
 - **Hard loopback binding (no user-supplied model URL)**: `backend/ai.py` pins `http://127.0.0.1:11434/api/chat` in code instead of reading an URL from requests or `.env`, preventing accidental exfiltration of school diagrams to cloud servers.
 - **Schema validity vs scientific interpretation**: Pydantic confirming `VisionModelOutput` only proves the model returned well-formed JSON with valid normalized boxes. It does **not** verify that a cell, key, bulb, or ammeter was correctly identified or wired — human comparison is always required, and `provenance` is hardcoded to `"live_ai_draft"`.
+- **Constant-time token comparison (`hmac.compare_digest`)**: Compares bearer tokens in constant time instead of stopping at the first mismatched character, reducing timing side-channel leaks.
+- **Dual PDF upload caps**: FastAPI's native `max_body_size` rejects oversized requests (`413`) before multipart buffering, while chunked streaming inside `upload_pdf` enforces the strict `15 MiB` file limit even if `Content-Length` is missing or spoofed.
+- **Isolated `pypdfium2` subprocess (`--worker`)**: PDF parsing and rendering run one page at a time in a separate OS process serialized by a lock with a `30s` timeout so malformed PDFs or slow renders cannot freeze FastAPI threads or stack memory.
+- **Letterbox-free normalized cropping**: Measuring pointer drags directly against `img.getBoundingClientRect()` (inside a tight `width: 100%; height: auto` wrapper) keeps `[x, y, width, height]` locked to the real PDF page pixels across window resizes.

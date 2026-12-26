@@ -150,3 +150,86 @@ test("rapid part changes cancel stale speech and keep only the final clip active
   expect(log.spoken[log.spoken.length - 1]).toContain("एमीटर");
   await expect(page.getByText(/अभी चल रहा:.*एमीटर/)).toBeVisible();
 });
+
+test("teacher studio opens explicitly, labels manual edits, and keeps crop locked on resize", async ({
+  page,
+}) => {
+  // 1x1 white PNG reused as a synthetic preview fixture strictly inside this route mock.
+  const tinyPngB64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=";
+  const fakeDocId = "0".repeat(32);
+
+  await page.route("**/api/studio/documents", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ docId: fakeDocId, pageCount: 1, sizeBytes: 1024, pages: [] }),
+    });
+  });
+  await page.route(`**/api/studio/documents/${fakeDocId}/pages/1`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        docId: fakeDocId,
+        pageNumber: 1,
+        pageCount: 1,
+        widthPx: 600,
+        heightPx: 800,
+        rotation: 0,
+        imageBase64: tinyPngB64,
+        extractedText: "Raw PDF sample line",
+        textQuality: "text_present",
+        textWarning: null,
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "शिक्षक स्टूडियो" }).click();
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Teacher Studio");
+  await expect(page.getByRole("link", { name: /jhsc111\.pdf/ })).toBeVisible();
+
+  await page.getByLabel(/Local presenter token/).fill("ephemeral-test-token-value-123456");
+  await page.getByLabel(/Select approved PDF/).setInputFiles({
+    name: "sample.pdf",
+    mimeType: "application/pdf",
+    buffer: Buffer.from("%PDF-1.4\n%%EOF\n"),
+  });
+  await page.getByRole("button", { name: "Upload PDF" }).click();
+  await expect(page.locator(".studio-preview-img")).toBeVisible();
+
+  await page.getByLabel("x", { exact: true }).fill("0.2");
+  await page.getByLabel("y", { exact: true }).fill("0.15");
+  await page.getByLabel("width", { exact: true }).fill("0.4");
+  await page.getByLabel("height", { exact: true }).fill("0.3");
+
+  const measureRatio = async () =>
+    page.evaluate(() => {
+      const img = document.querySelector(".studio-preview-img").getBoundingClientRect();
+      const ov = document.querySelector(".studio-crop-overlay").getBoundingClientRect();
+      return {
+        x: (ov.left - img.left) / img.width,
+        y: (ov.top - img.top) / img.height,
+        w: ov.width / img.width,
+        h: ov.height / img.height,
+      };
+    });
+
+  const before = await measureRatio();
+  await page.setViewportSize({ width: 360, height: 800 });
+  const after = await measureRatio();
+  for (const [key, expected] of [
+    ["x", 0.2],
+    ["y", 0.15],
+    ["w", 0.4],
+    ["h", 0.3],
+  ]) {
+    expect(Math.abs(before[key] - expected)).toBeLessThan(0.01);
+    expect(Math.abs(after[key] - expected)).toBeLessThan(0.01);
+  }
+
+  await page.getByLabel("Editable text before inference").fill("Corrected Hindi text");
+  await expect(page.getByText(/Manual correction/)).toBeVisible();
+});

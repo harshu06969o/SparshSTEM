@@ -89,4 +89,11 @@ test("preserves core accessibility controls and media queries", () => {
   // Regression guard: Vite proxy prefix must include trailing slash so /api.js is served locally.
   const viteConfig = readFileSync(new URL("./vite.config.js", import.meta.url), "utf8");
   assert.match(viteConfig, /"\/api\/":/);
+
+  // Regression guard: Studio code keeps token in memory only (strip comments before scanning).
+  const studio = readFileSync(new URL("./Studio.jsx", import.meta.url), "utf8");
+  const studioCode = studio.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  assert.doesNotMatch(studioCode, /localStorage|sessionStorage|VITE_|dangerouslySetInnerHTML/);
+  assert.match(studioCode, /autoComplete="off"/);
+  assert.match(studioCode, /rel="noopener noreferrer"/);
 });

@@ -29,6 +29,12 @@ from ai import (
 from checks import check_diagram_dict
 from main import SAMPLE_PACK_PATH, create_app, load_lesson_packs
 from models import LessonPack
+from pdf import (
+    MAX_PDF_BYTES,
+    assess_extracted_text,
+    cleanup_expired_documents,
+    delete_document,
+)
 
 client = TestClient(create_app())
 
@@ -323,3 +329,164 @@ def test_ai_cli_blocks_without_opt_in_flag(tmp_path: Path, capsys: pytest.Captur
     exit_code = ai_cli_main(["--image", str(sample_png)])
     assert exit_code == 2
     assert "opt-in" in capsys.readouterr().err
+
+
+def _make_minimal_pdf(text: str = "Hello Vidyut 11.1", page_count: int = 1) -> bytes:
+    """Build a valid multi-page uncompressed PDF with real text for worker tests."""
+    objects: list[bytes] = []
+    kids_refs = []
+    objects.append(b"")  # placeholder for Catalog (1)
+    objects.append(b"")  # placeholder for Pages (2)
+    font_obj_num = 3
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+    next_num = 4
+    for i in range(page_count):
+        content_num = next_num
+        page_num = next_num + 1
+        next_num += 2
+        stream = f"BT /F1 18 Tf 72 720 Td ({text} p{i + 1}) Tj ET".encode("latin-1")
+        objects.append(
+            f"<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+            + stream
+            + b"\nendstream"
+        )
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 {font_obj_num} 0 R >> >> "
+            f"/Contents {content_num} 0 R >>".encode("ascii")
+        )
+        kids_refs.append(f"{page_num} 0 R")
+
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[1] = f"<< /Type /Pages /Kids [{' '.join(kids_refs)}] /Count {page_count} >>".encode("ascii")
+
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for idx, body in enumerate(objects, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{idx} 0 obj\n".encode("ascii"))
+        buf.extend(body)
+        buf.extend(b"\nendobj\n")
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for offset in offsets[1:]:
+        buf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(buf)
+
+
+def test_studio_routes_disabled_by_default_and_reject_weak_token(tmp_path: Path) -> None:
+    default_client = TestClient(create_app(runtime_dir=tmp_path))
+    assert default_client.post("/api/studio/documents").status_code == 404
+
+    weak_client = TestClient(
+        create_app(studio_enabled="1", studio_token="too-short", runtime_dir=tmp_path)
+    )
+    assert weak_client.post("/api/studio/documents").status_code == 404
+
+
+def test_studio_auth_upload_render_crop_errors_and_cleanup(tmp_path: Path) -> None:
+    token = "test-studio-secret-token-with-at-least-32-chars"
+    studio_client = TestClient(
+        create_app(studio_enabled="1", studio_token=token, runtime_dir=tmp_path)
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    pdf_bytes = _make_minimal_pdf("Vidyut circuit diagram", page_count=2)
+
+    # Missing token and query-string token must both be rejected.
+    assert studio_client.post(
+        "/api/studio/documents",
+        files={"file": ("../../evil.pdf", pdf_bytes, "application/pdf")},
+    ).status_code == 401
+    assert studio_client.post(
+        f"/api/studio/documents?token={token}",
+        files={"file": ("test.pdf", pdf_bytes, "application/pdf")},
+    ).status_code == 401
+
+    # Non-PDF bytes rejected safely.
+    bad_sig = studio_client.post(
+        "/api/studio/documents",
+        headers=headers,
+        files={"file": ("fake.pdf", b"not a real pdf", "application/pdf")},
+    )
+    assert bad_sig.status_code == 422
+
+    # Oversized upload rejected before buffering / via streamed cap (413).
+    too_big = studio_client.post(
+        "/api/studio/documents",
+        headers=headers,
+        files={"file": ("big.pdf", b"%PDF-" + b"0" * (MAX_PDF_BYTES + 1024), "application/pdf")},
+    )
+    assert too_big.status_code == 413
+
+    # Valid upload ignores user filename and stores under a 32-hex random ID.
+    uploaded = studio_client.post(
+        "/api/studio/documents",
+        headers=headers,
+        files={"file": ("../../user-name.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert uploaded.status_code == 200
+    meta = uploaded.json()
+    doc_id = meta["docId"]
+    assert len(doc_id) == 32
+    assert meta["pageCount"] == 2
+    assert (tmp_path / f"{doc_id}.pdf").exists()
+    assert not any("user-name" in p.name for p in tmp_path.iterdir())
+
+    # Valid page renders raster PNG and extracts text.
+    rendered = studio_client.get(f"/api/studio/documents/{doc_id}/pages/1", headers=headers)
+    assert rendered.status_code == 200
+    page_data = rendered.json()
+    assert page_data["pageNumber"] == 1
+    assert page_data["widthPx"] > 0 and page_data["heightPx"] > 0
+    assert "Vidyut" in page_data["extractedText"]
+    assert page_data["textQuality"] == "text_present"
+
+    # Bad page number fails cleanly.
+    assert studio_client.get(
+        f"/api/studio/documents/{doc_id}/pages/9", headers=headers
+    ).status_code == 422
+
+    # Invalid crop fails cleanly; valid crop returns PNG dimensions.
+    assert studio_client.post(
+        f"/api/studio/documents/{doc_id}/crop",
+        headers=headers,
+        json={"pageNumber": 1, "box": [0.9, 0.9, 0.5, 0.5]},
+    ).status_code == 422
+
+    cropped = studio_client.post(
+        f"/api/studio/documents/{doc_id}/crop",
+        headers=headers,
+        json={"pageNumber": 1, "box": [0.1, 0.05, 0.5, 0.25]},
+    )
+    assert cropped.status_code == 200
+    crop_data = cropped.json()
+    assert crop_data["cropWidth"] > 16 and crop_data["cropHeight"] > 16
+
+    # Explicit delete removes files immediately.
+    deleted = studio_client.delete(f"/api/studio/documents/{doc_id}", headers=headers)
+    assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+    assert not (tmp_path / f"{doc_id}.pdf").exists()
+    assert not (tmp_path / f"{doc_id}.json").exists()
+
+
+def test_garbled_ocr_detection_and_ttl_cleanup(tmp_path: Path) -> None:
+    quality, warning = assess_extracted_text("अ\ufffdब\ufffdग\ufffdघ\ufffd")
+    assert quality == "possible_garbled"
+    assert warning is not None
+
+    sparse_quality, _ = assess_extracted_text("11.1")
+    assert sparse_quality == "sparse_or_empty"
+
+    fake_id = "a" * 32
+    pdf_file = tmp_path / f"{fake_id}.pdf"
+    meta_file = tmp_path / f"{fake_id}.json"
+    pdf_file.write_bytes(b"%PDF-1.4")
+    meta_file.write_text(json.dumps({"docId": fake_id, "expiresAt": 1.0}), encoding="utf-8")
+    assert cleanup_expired_documents(tmp_path, now=100.0) == 1
+    assert not pdf_file.exists() and not meta_file.exists()
+    assert delete_document("b" * 32, tmp_path) is False

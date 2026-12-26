@@ -4,70 +4,71 @@ Last updated: **2026-12-26**
 
 ## Current Stage
 
-**Local vision feasibility client implemented (`backend/ai.py` + `backend/.env.example`); live local inference `BLOCKED` (Ollama not installed / no model pulled yet; awaiting explicit user consent for download).**
-
-Previous milestone preserved untouched: **`STABLE NON-AI BASELINE`** (UI unchanged).
-
-## Reference Model Choice & Constraints
-
-- **Reference default tag:** `qwen3-vl:2b` (`~1.9 GB` weights, `~4 GB` min RAM) — selected for this constrained Windows 11 laptop (`15.61 GB` total RAM, **`3.03 GB` free** at check time, integrated Intel Arc graphics, `12.33 GB` free on `C:`, `142.88 GB` free on `D:`).
-- **Optional higher-capacity tag:** `qwen3-vl:4b` (`~3.3 GB` weights, `~6–8 GB` min RAM) — only after closing heavy background apps and moving `OLLAMA_MODELS` to `D:\OllamaModels`.
-- **Loopback enforcement:** `backend/ai.py` hard-binds `http://127.0.0.1:11434/api/chat` (no user-supplied URL, no remote API, no silent tag substitution).
-- **Schema vs science separation:** `VisionInspectionResult` reports `schemaValid` separately from `graphErrors` (via `checks.py`) and leaves `Human comparison` explicit so a model can never approve its own facts. `provenance` is hardcoded to `"live_ai_draft"`.
-
-## Observed Weaknesses / Unverified Live Risks
-
-- Live inference accuracy, Hindi label OCR quality, box precision, elapsed latency on Intel Arc, and constant-response behavior on two real drawings have **not** been observed yet because Ollama is not installed.
-- Expected failure modes guarded in code & unit tests: missing model (`404`), server failure, timeout (`120s`), oversized output (`64 KiB`), invalid/non-finite JSON, self-approved `provenance` injection, hidden `message.thinking` leakage, and unsupported tags.
+**Teacher Studio implemented (`backend/pdf.py`, opt-in auth-gated `/api/studio` routes, `frontend/Studio.jsx`).**
+All backend tests (`19 passed`), frontend unit/regression tests (`12 passed`), Vite production build (`Pass`), and Playwright E2E smoke tests (`7 passed`) are green. Live Ollama vision inference remains **`BLOCKED`** until Ollama is installed and a model is pulled with your consent.
 
 ## Files Created or Updated
 
 ### Backend (`backend/`)
-- `backend/ai.py` — HTTPX loopback client (`POST http://127.0.0.1:11434/api/chat`, `stream: false`, `think: false`, `options.temperature: 0.1`, raw base64 PNG in `images`, `VisionModelOutput.model_json_schema()` in `format`), pure stdlib PNG `IHDR` dimension check, untrusted-image-text prompt, explicit typed errors (no fallback to `sample.json`), `detect_constant_response()`, and opt-in CLI smoke tool (`--enable-live-ai`, optional `--compare-image`)
-- `backend/.env.example` — server-side env template (`OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS`, `OLLAMA_MAX_OUTPUT_BYTES`, `OLLAMA_ENABLE_LIVE=0`); intentionally omits `OLLAMA_BASE_URL`
-- `backend/test_app.py` — added 4 mocked unit/regression tests (total `16`): PNG dimensions & rejection; exact loopback payload & hidden `thinking` suppression; all explicit error paths (`UnsupportedModelError`, `MissingModelError`, `OllamaRequestError`, `ModelTimeoutError`, `OversizedOutputError`, `InvalidAIOutputError`, forbidden self-approved `provenance`) + constant-response detection; CLI opt-in block exit code `2`
+- `backend/pdf.py` — bounded separate `pypdfium2 5.16.0` worker process (`--worker`, serialized with `threading.Lock`, `30s` timeout, one page per render, pure stdlib PNG encoder with zero Pillow dependency); validates `%PDF-` signature, max `15 MiB`, max `40` pages, `4 MP` pixel budget, max `8:1` aspect ratio, encrypted/malformed errors, upright rotation via PDFium, random 32-hex IDs in ignored `backend/runtime/`, 30-min TTL cleanup, explicit delete, and honest `assess_extracted_text()` checking garbled replacement/PUA glyphs **before** short-length checks
+- `backend/main.py` — authoring routes `/api/studio/*` disabled by default (`404`); registered only when `STUDIO_ENABLED=1` and `STUDIO_TOKEN` (`>= 24` chars). Checks loopback host (`127.0.0.1` / `::1` / `testclient`), rejects query-string `?token=`, verifies `Authorization: Bearer` via `hmac.compare_digest`, applies native FastAPI `max_body_size` pre-buffering limit plus second streamed `15 MiB` cap, and uses no broad CORS
+- `backend/requirements.txt` — pinned `pypdfium2==5.16.0` and `python-multipart==0.0.37` alongside existing dependencies
+- `backend/.env.example` — added `STUDIO_ENABLED=0` and commented `STUDIO_TOKEN=` generation command (server-side only)
+- `backend/test_app.py` — added 3 tests (total `19`): studio disabled by default & weak token rejected; missing/query token `401`, bad signature `422`, oversized `413`, random ID upload ignoring user filename, render page + extracted text, bad page `422`, invalid crop `422`, valid crop PNG dimensions, explicit delete; garbled OCR classification & TTL cleanup
+
+### Frontend (`frontend/`)
+- `frontend/Studio.jsx` — separate teacher view reached via explicit footer button (`शिक्षक स्टूडियो` / `Teacher Studio`); keeps bearer token strictly in React `useState` session memory (never `localStorage`, `sessionStorage`, URL, or `VITE_*`); prominent notice that a local token is not full school auth; official NCERT link (`https://www.ncert.nic.in/textbook/pdf/jhsc111.pdf`, never redistributed); multipart PDF upload, page selector, delete button, optional printed page & figure ref fields (with visual verification reminder), letterbox-free pointer rectangle + keyboard numeric `[x, y, width, height]` crop synced bidirectionally, crop preview, honest OCR warning banner, and editable nearby text labelled `Manual correction` vs `Raw PDF text`
+- `frontend/api.js` — added `uploadStudioPdf`, `fetchStudioPage`, `cropStudioPage`, and `deleteStudioPdf` sending token exclusively in `Authorization: Bearer` header
+- `frontend/App.jsx` — adds explicit footer link to Studio (`#studio`), stops audio on entering Studio, preserves learner view untouched
+- `frontend/styles.css` — high-contrast styles for Studio forms, tight letterbox-free preview wrapper, crop overlay, and crop preview image (`48px` targets, double-ring focus)
+- `frontend/a11y.test.js` — added code-only (comment-stripped) regression guard confirming `Studio.jsx` has no `localStorage`, `sessionStorage`, `VITE_`, or `dangerouslySetInnerHTML`, uses `autoComplete="off"` and `rel="noopener noreferrer"`
+- `frontend/e2e.spec.js` — added Test 7 (total `7`) verifying explicit Studio entry, NCERT link, mocked upload/render, crop box staying locked within `< 0.01` ratio drift across `1280×800` → `360×800` resize, and `Manual correction` badge after editing text
 
 ### Root Docs
-- `README.md` — updated stage banner, file tree, pull/confirm/smoke CLI commands, loopback binding note, and schema-vs-science explanation
-- `STATUS.md` — updated with Ollama/resource check, reference model choice, blocked live inference status, exact results, skipped checks, and next step
+- `README.md` — updated stage banner, tree, opt-in Studio launch commands, NCERT PDF note, and concept explanations
+- `STATUS.md` — updated with Step results, timeout adjustment, skipped checks, and risks
 
 ### Unchanged
-- Entire `frontend/` directory (UI preserved unchanged from the stable non-AI baseline), `backend/main.py`, `backend/models.py`, `backend/checks.py`, `backend/sample.json`, `backend/requirements.txt`.
+- `backend/ai.py`, `backend/checks.py`, `backend/models.py`, `backend/sample.json`, `frontend/audio.js`, `frontend/audio.test.js`, `frontend/Circuit.jsx`, `frontend/circuitLogic.js`, `frontend/circuit.test.js`, `frontend/index.html`, `frontend/main.jsx`, `frontend/vite.config.js`, `frontend/playwright.config.js`, `frontend/package.json`, `frontend/package-lock.json`
 
 ## Commands Run and Evidence
 
-1. **Ollama & resource check**
-   - `ollama` not found on `PATH` or at `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`; `OLLAMA_MODELS` unset.
-   - RAM: `3.03 GB` free / `15.61 GB` total. Disk free: `C: 12.33 GB`, `D: 142.88 GB`, `E: 152.01 GB`.
-2. **Pre-change tests**
-   - `pytest -v` → `12 passed, 1 warning in 12.04s`; `npm test` → `12 pass, 0 fail in 3.96s`.
-   - `git status --short --branch` → `## main...origin/main [ahead 1]` (clean).
-3. **`.gitignore` check**
-   - `git check-ignore -v backend/.env` → `.gitignore:10:.env` (ignored).
-   - `git check-ignore -v backend/.env.example` → `.gitignore:12:!.env.example` (kept tracked).
-4. **Post-change verification**
-   - Backend: `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -v` → **`16 passed, 1 warning in 8.46s`** (Starlette deprecation notice for `httpx`).
-   - Frontend unit/regression: `Set-Location frontend; npm test` → **`12 pass, 0 fail in 1.47s`**.
-   - Production build: `Set-Location frontend; npm run build` → **Pass** (`dist/index.html 0.51 kB`, `dist/assets/index-CJAfIzFC.css 11.84 kB`, `dist/assets/index-DKH06zwM.js 259.16 kB`, `12.21s`).
+1. **Pre-change check**
+   - `pytest -v` → `16 passed, 1 warning in 9.17s`; `npm test` → `12 pass, 0 fail in 1.24s`; `git status` clean (`## main...origin/main [ahead 2]`).
+2. **Package install & API inspection (`backend/.venv`)**
+   - `uv pip install python-multipart pypdfium2` → `python-multipart==0.0.37`, `pypdfium2==5.16.0`. Confirmed `FastAPI.__init__` and `APIRouter.__init__` support `max_body_size` in `fastapi==0.168.5`.
+3. **Bugs caught during testing & fixed**
+   - `assess_extracted_text()` checked `len < 12` before replacement glyphs, mislabelling short garbled OCR as `sparse_or_empty` → moved garbled check first.
+   - `a11y.test.js` matched our own comment mentioning `localStorage` in `Studio.jsx` → stripped JS comments before scanning code.
+   - `Studio.jsx` had literal Markdown backticks inside JSX text → replaced with `<code>` tags.
+   - Worker `15s` timeout fired (`504`) once during cold render under load → bumped `WORKER_TIMEOUT_SECONDS` to `30.0` and PNG `zlib` compression level `6` → `3`.
+4. **Final verification (all green)**
+   - Backend: `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -v` → **`19 passed, 1 warning in 54.09s`** (Starlette deprecation notice for `httpx`).
+   - Frontend unit/regression: `Set-Location frontend; npm test` → **`12 pass, 0 fail in 1.39s`**.
+   - Production build: `Set-Location frontend; npm run build` → **Pass** (`dist/index.html 0.51 kB`, `dist/assets/index-L91wR1O5.css 13.50 kB`, `dist/assets/index-n6ylGWGj.js 270.67 kB`, `4.48s`).
+   - Playwright E2E (solo): `Set-Location frontend; npm run test:e2e` → **`7 passed (2.1m)`** in system Chrome.
 
 ## Verification Status
 
 | Check | Status | Reason / Evidence |
 | --- | --- | --- |
-| Backend tests (`pytest -v`) | **Pass** | `16 passed, 1 warning` — includes mocked `ai.py` payload, error paths, constant-response check, and CLI opt-in gate. |
-| Frontend unit/regression (`npm test`) | **Pass** | `12 pass, 0 fail` — UI unchanged. |
+| Backend tests (`pytest -v`) | **Pass** | `19 passed, 1 warning` — auth off-by-default, weak token rejection, missing/query token `401`, `413` oversized, bad sig `422`, real `pypdfium2` render & crop, bad page/crop `422`, explicit delete, garbled OCR, TTL cleanup. |
+| Frontend unit/regression (`npm test`) | **Pass** | `12 pass, 0 fail` — includes `Studio.jsx` memory-only token & safe-HTML guard. |
 | Production build (`npm run build`) | **Pass** | Clean build into `frontend/dist/`. |
-| Live local Ollama inference (`--enable-live-ai`) | **Blocked** | Ollama is not installed and no model (`qwen3-vl:2b` / `qwen3-vl:4b`) is pulled yet; large download deferred until explicit user consent. |
-| Playwright E2E (`npm run test:e2e`) | **Skipped** | Frontend UI files were untouched in this task; re-run whenever UI changes resume. |
+| Playwright E2E (`npm run test:e2e`) | **Pass** | `7 passed (2.1m)` — includes Studio resize-locked crop (`< 0.01` drift) and `Manual correction` badge. |
+| Real NCERT `jhsc111.pdf` visual figure-number check | **Skipped** | PDF is not bundled/redistributed; open locally from NCERT and visually verify printed pages and figure numbers. |
+| Encrypted PDF real fixture test | **Skipped** | Encrypted PDF handling is implemented (`PDFEncryptedError`), though no encrypted sample PDF was committed to test it end-to-end. |
+| Live local Ollama inference | **Blocked** | Ollama is not installed and no model weights have been downloaded without explicit consent. |
 
 ## Open Risks
 
-- **Live vision feasibility is still unproven**: Only mocked HTTPX unit tests ran. Do not claim Qwen3-VL accuracy until two real distinct local PNG drawings run through `backend/ai.py --enable-live-ai`.
-- **Tight free RAM (`3.03 GB` free)**: Close heavy background apps before running `qwen3-vl:2b` (`~4 GB` min RAM) or `qwen3-vl:4b` (`~6–8 GB` min RAM).
-- **Low `C:` free disk (`12.33 GB`)**: Set `OLLAMA_MODELS=D:\OllamaModels` before pulling weights.
+- **Verify real NCERT `jhsc111.pdf` visually**: Hindi font encodings in PDFs sometimes extract garbled glyphs; always inspect `extractedText` and check figure numbers visually before creating a draft.
+- **Encrypted PDF fixture untested**: Code catches PDFium password errors, but verify with a real password-protected PDF if needed.
+- **PDF worker latency on constrained laptops**: Cold `pypdfium2` subprocess start can take several seconds (`30s` timeout cap).
+- **Local bearer token is not school auth**: Never bind the studio-enabled server to a public/shared network interface (`0.0.0.0`).
 - **Starlette `1.11.2` deprecation warning on `httpx`**: Carried over.
 
 ## Next Step
 
-1. Confirm whether you want to install Ollama (`winget install Ollama.Ollama`), set `OLLAMA_MODELS=D:\OllamaModels`, and pull **`qwen3-vl:2b`** (`~1.9 GB`) or **`qwen3-vl:4b`** (`~3.3 GB`).
-2. Run `backend/ai.py --enable-live-ai` on two distinctly different local PNG diagrams and fill in the human scientific comparison.
+1. Manually open `https://www.ncert.nic.in/textbook/pdf/jhsc111.pdf` locally, launch FastAPI with `STUDIO_ENABLED=1` and a generated `STUDIO_TOKEN`, upload it in **Teacher Studio**, test pointer + numeric cropping and resize, visually verify a figure number (for example an electric circuit figure), and click **Delete temporary PDF** afterward.
+2. Decide whether to install Ollama / pull `qwen3-vl:2b` or share your next prompt.

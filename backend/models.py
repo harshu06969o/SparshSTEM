@@ -36,6 +36,13 @@ PartKind = Literal[
 ]
 
 
+LayoutMode = Literal[
+    "simple_series_loop",
+    "authorised_raster",
+    "accessible_list_only",
+]
+
+
 class DiagramPart(BaseModel):
     model_config = STRICT_CONFIG
 
@@ -90,6 +97,7 @@ class Diagram(BaseModel):
     id: str = Field(min_length=1)
     titleHi: str = Field(min_length=1)
     altHi: str = Field(min_length=1)
+    layoutMode: LayoutMode | None = None
     parts: list[DiagramPart] = Field(min_length=1)
     links: list[DiagramLink]
     traversal: list[str] = Field(min_length=1)
@@ -103,10 +111,13 @@ class Diagram(BaseModel):
 
     @model_validator(mode="after")
     def validate_graph_and_traversal(self) -> Diagram:
+        # Unfamiliar branching/partial diagrams keep strict ID/link checks without forcing a chain.
+        require_chain = self.layoutMode in (None, "simple_series_loop")
         errors = check_graph_and_traversal(
             [part.id for part in self.parts],
             [(link.id, link.fromId, link.toId) for link in self.links],
             self.traversal,
+            require_connected_traversal=require_chain,
         )
         if errors:
             raise ValueError("; ".join(errors))
@@ -164,6 +175,9 @@ class AssetItem(BaseModel):
     kind: str = Field(min_length=1)
     path: str = Field(min_length=1)
     altHi: str = Field(min_length=1)
+    mediaType: str | None = None
+    sha256: str | None = None
+    version: str | None = None
 
 
 class LessonPack(BaseModel):
@@ -177,6 +191,12 @@ class LessonPack(BaseModel):
     source: str = Field(min_length=1)
     provenance: ProvenanceLabel
     overviewHi: str = Field(min_length=1)
+    chapter: str | None = None
+    sourcePage: int | None = None
+    printedPage: str | None = None
+    figureRef: str | None = None
+    reviewStatus: str | None = None
+    isOriginalDemo: bool = False
     diagram: Diagram
     graph: GraphSection | None = None
     equation: EquationSection | None = None
@@ -197,6 +217,26 @@ class PackSummary(BaseModel):
     provenance: ProvenanceLabel
     overviewHi: str
     partCount: int
+    latestVersion: int | None = None
+    isOriginalDemo: bool = False
+    chapter: str | None = None
+    sourcePage: int | None = None
+    printedPage: str | None = None
+    figureRef: str | None = None
+    reviewStatus: str | None = None
+
+
+class PublishedVersionInfo(BaseModel):
+    model_config = STRICT_CONFIG
+
+    version: int = Field(ge=1)
+    versionTag: str
+    schemaVersion: str
+    createdAt: str
+    provenance: ProvenanceLabel
+    isLatest: bool
+    partCount: int
+    assetCount: int
 
 
 class HealthResponse(BaseModel):

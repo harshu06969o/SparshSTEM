@@ -4,7 +4,7 @@ A GHCI 27 Accessible Learning prototype for visually impaired learners in Classe
 
 The goal is a two-part system: prepare **reviewed** interactive Hindi lessons with local AI assistance, and let Android learners use those lesson packs **offline**.
 
-> Current stage: **Studio draft pipeline wired (`POST /api/studio/drafts`).** Backend (`21 passed`), frontend unit (`12 passed`), production build (`Pass`), and Playwright E2E (`8 passed`) all green. Live Ollama inference remains **blocked** until Ollama is installed.
+> Current stage: **End-to-end immutable versioned publishing connected from Teacher Studio to Learner view.** Backend (`24 passed`), frontend unit (`13 passed`), production build (`510ms`), and Playwright E2E (`10 passed in 22.2s`, exit `0`) are green. Live local Ollama inference remains **`BLOCKED`** (Ollama not installed on this machine).
 
 ## Project Structure
 
@@ -13,7 +13,8 @@ SparshSTEM/
 ├── backend/
 │   ├── main.py            # FastAPI routes for /api/health, /api/packs, and opt-in auth-gated /api/studio
 │   ├── models.py          # Pydantic v2 versioned pack schema delegating graph/box checks to checks.py
-│   ├── checks.py          # Reusable checks for ASCII IDs, self-links, duplicates, boxes, nonfinite values, traversals
+│   ├── checks.py          # Reusable checks, plain-language field issues, and simple-loop eligibility
+│   ├── store.py           # One-DB SQLite review store (parameterized, transactions, rev locks, history)
 │   ├── pdf.py             # Bounded isolated pypdfium2 worker, TTL runtime storage, render/crop, OCR honesty check
 │   ├── ai.py              # Opt-in loopback-only Ollama vision client & CLI smoke tool (no auto fallback)
 │   ├── .env.example       # Server-side Ollama & Studio settings template (no VITE_* secrets)
@@ -26,6 +27,7 @@ SparshSTEM/
 │   ├── main.jsx           # React entry point
 │   ├── App.jsx            # Accessible Hindi-first shell coordinating lesson view, audio, and Studio link
 │   ├── Studio.jsx         # Separate local teacher workspace (memory-only token, PDF crop, text review)
+│   ├── Review.jsx         # Accessible human review editor, issue links, fault demo, and gated publish
 │   ├── Circuit.jsx        # Primary semantic HTML list + synchronized inline SVG with true cell gap
 │   ├── circuitLogic.js    # Pure order-independent graph, topology, navigation, and SVG coordinate math
 │   ├── api.js             # Fetch helpers for public /api/packs and Bearer-protected /api/studio routes
@@ -94,10 +96,13 @@ Write-Host "Copy this local token into Teacher Studio (do not commit or share): 
 Open `http://127.0.0.1:5173`, click **शिक्षक स्टूडियो** in the footer, paste the token into session memory, and select your own locally downloaded copy of the official NCERT Class 10 Hindi *Vidyut* PDF (`https://www.ncert.nic.in/textbook/pdf/jhsc111.pdf` — SparshSTEM never redistributes NCERT PDFs).
 
 The API listens on `http://127.0.0.1:8000`:
-- `GET /api/health` — returns `{"status": "ok", "packCount": 1}`
-- `GET /api/packs` — returns pack summaries
-- `GET /api/packs/vidyut-demo-simple-circuit` — returns the full validated demo pack
-- Missing ID returns HTTP `404`
+- `GET /api/health` — returns `{"status": "ok", "packCount": <demo + published count>}`
+- `GET /api/packs` — returns pack summaries (`original_demo` kept separate ahead of published `reviewed_pack` entries)
+- `GET /api/packs/{id}` — returns the latest immutable version (for `vidyut-demo-simple-circuit`, returns `sample.json`)
+- `GET /api/packs/{id}/versions` — lists immutable published versions (metadata only)
+- `GET /api/packs/{id}/versions/{version}` — returns an exact immutable snapshot
+- `GET /api/packs/{id}/versions/{version}/assets/{assetId}` — serves only allowlisted published artwork with exact `media_type` and `X-Content-Type-Options: nosniff`
+- Missing ID / unknown version / unknown asset returns HTTP `404`
 
 ### Frontend Setup (Second Terminal)
 
@@ -249,3 +254,8 @@ Do **not** download model weights or install global Python packages yet. When yo
 - **Letterbox-free normalized cropping**: Measuring pointer drags directly against `img.getBoundingClientRect()` (inside a tight `width: 100%; height: auto` wrapper) keeps `[x, y, width, height]` locked to the real PDF page pixels across window resizes.
 - **Draft vs published schemas + 1 bounded repair**: `CircuitDraftContent` is strictly separate from `LessonPack`, forbids extra/approval/HTML/URL fields, requires cited `evidenceRefs` from the server-supplied list, allows at most one repair attempt on invalid structure only, and leaves any previous cached draft intact on timeouts or failures.
 - **Inference semaphore (`asyncio.Semaphore(1)`)**: Serializes async calls to local Ollama so low-RAM laptops never stack concurrent vision inferences, and never shows fake progress percentages.
+- **SQLite optimistic revision locking (`expectedRevision`)**: `store.py` opens one fresh connection per operation with `BEGIN IMMEDIATE` transactions and refuses stale saves/publishes with `HTTP 409 Conflict`. Any content edit invalidates previous approval, audio, and questions automatically.
+- **Rule checks vs visual truth**: Passing topology, unit, and label-consistency checks never proves a diagram matches the textbook page (for example, a line crossing does not prove a junction). Publication requires all 4 explicit human visual-comparison checkboxes.
+- **Immutable versioned packs & opaque IDs**: Publishing creates an opaque `pack_<hex>` ID and stores a strictly projected public `LessonPack` snapshot inside `published_versions` inside one atomic `BEGIN IMMEDIATE` transaction. Drafts, review notes, prompts, private raw crops, `sourceDocId`, and local file paths are never exposed on public endpoints.
+- **Allowlisted asset serving & pointer revert**: Optional permitted artwork is written to ignored `backend/runtime/published/` under an opaque `asset_<hex>` ID, SHA-256 verified, and bound to `(pack_id, version, asset_id)`. Reverting latest (`POST /api/studio/packs/{id}/revert`) updates only `published_packs.latest_version` without rewriting or deleting any prior version.
+- **Honest unfamiliar diagram rendering**: Approved diagrams with permitted artwork render the authorised raster with semantic button overlays (no invented wire routes); unsupported diagrams without permitted artwork or a verified 4-part simple loop display `"स्थानिक दृश्य उपलब्ध नहीं है"` / `"Spatial view is unavailable"` alongside the verified connection list and never substitute `sample.json`.

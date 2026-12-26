@@ -34,6 +34,17 @@ export function fetchPackById(packId, signal) {
   return requestJson(`/api/packs/${encodeURIComponent(packId)}`, { signal });
 }
 
+export function fetchPackVersions(packId, signal) {
+  return requestJson(`/api/packs/${encodeURIComponent(packId)}/versions`, { signal });
+}
+
+export function fetchPackByIdAndVersion(packId, version, signal) {
+  return requestJson(
+    `/api/packs/${encodeURIComponent(packId)}/versions/${encodeURIComponent(version)}`,
+    { signal }
+  );
+}
+
 function bearerHeader(token) {
   // Pass studio token exclusively via Authorization header — never in query strings or storage.
   return { Authorization: `Bearer ${token}` };
@@ -83,5 +94,66 @@ export function generateStudioDraft(payload, token, signal) {
     },
     body: JSON.stringify(payload),
     signal,
+  });
+}
+
+export function listStudioReviews(token) {
+  return requestJson("/api/studio/reviews", { headers: bearerHeader(token) });
+}
+
+export function seedFaultDemoReview(token) {
+  return requestJson("/api/studio/reviews/fault-demo", {
+    method: "POST",
+    headers: bearerHeader(token),
+  });
+}
+
+export function createReviewFromDraft(payload, token) {
+  return requestJson("/api/studio/reviews/from-draft", {
+    method: "POST",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchStudioReview(draftId, token) {
+  return requestJson(`/api/studio/reviews/${encodeURIComponent(draftId)}`, {
+    headers: bearerHeader(token),
+  });
+}
+
+export function saveStudioReview(draftId, payload, token) {
+  return requestJson(`/api/studio/reviews/${encodeURIComponent(draftId)}`, {
+    method: "PUT",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function publishStudioReview(draftId, payload, token) {
+  return requestJson(`/api/studio/reviews/${encodeURIComponent(draftId)}/publish`, {
+    method: "POST",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function revertPublishedPackLatest(packId, payload, token) {
+  return requestJson(`/api/studio/packs/${encodeURIComponent(packId)}/revert`, {
+    method: "POST",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
   });
 }

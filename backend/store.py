@@ -1,0 +1,1219 @@
+"""SQLite review draft store and immutable versioned lesson pack registry."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ai import read_png_dimensions
+from checks import check_review_content, evaluate_simple_loop_eligibility, is_stable_id
+from models import LessonPack, PackSummary
+
+RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
+DB_PATH = RUNTIME_DIR / "sparshstem.db"
+PUBLISHED_ASSETS_SUBDIR = "published"
+MAX_PUBLISHED_ASSET_BYTES = 4 * 1024 * 1024
+FAULT_DEMO_ID = "fault_demo_bad_link"
+ALLOWED_ROLES = frozenset({"teacher_reviewer", "content_author", "presenter"})
+
+
+class StoreError(RuntimeError):
+    """Base error for SQLite review and publication persistence."""
+
+
+class ReviewNotFoundError(StoreError):
+    """Raised when a review draft ID does not exist."""
+
+
+class PackNotFoundError(StoreError):
+    """Raised when a published pack, version, or allowlisted asset does not exist."""
+
+
+class RevisionConflictError(StoreError):
+    """Raised when an edit or publish targets an outdated revision number."""
+
+    def __init__(self, message: str, current_revision: int) -> None:
+        super().__init__(message)
+        self.current_revision = current_revision
+
+
+class PublishBlockedError(StoreError):
+    """Raised when validation errors, unresolved items, or missing confirmations block publish."""
+
+    def __init__(self, message: str, validation: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.validation = validation
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    # One fresh connection per operation avoids sharing sqlite3 connections across threads.
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db(db_path: Path = DB_PATH) -> None:
+    with closing(_connect(db_path)) as conn:
+        with conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS review_drafts (
+                    draft_id TEXT PRIMARY KEY,
+                    provenance TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    source_json TEXT NOT NULL,
+                    content_json TEXT NOT NULL,
+                    approval_json TEXT,
+                    audio_valid INTEGER NOT NULL DEFAULT 0,
+                    questions_valid INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS review_history (
+                    history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    draft_id TEXT NOT NULL REFERENCES review_drafts(draft_id) ON DELETE CASCADE,
+                    revision INTEGER NOT NULL,
+                    action TEXT NOT NULL,
+                    actor_role TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    before_json TEXT,
+                    after_json TEXT NOT NULL,
+                    summary TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS published_packs (
+                    pack_id TEXT PRIMARY KEY,
+                    draft_id TEXT NOT NULL UNIQUE,
+                    latest_version INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS published_versions (
+                    pack_id TEXT NOT NULL REFERENCES published_packs(pack_id) ON DELETE CASCADE,
+                    version INTEGER NOT NULL,
+                    schema_version TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    pack_json TEXT NOT NULL,
+                    asset_manifest_json TEXT NOT NULL,
+                    PRIMARY KEY (pack_id, version)
+                );
+
+                CREATE TABLE IF NOT EXISTS published_assets (
+                    pack_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    asset_id TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    storage_rel TEXT NOT NULL,
+                    PRIMARY KEY (pack_id, version, asset_id),
+                    FOREIGN KEY (pack_id, version)
+                        REFERENCES published_versions(pack_id, version)
+                        ON DELETE CASCADE
+                );
+                """
+            )
+
+
+def _normalize_role(role: str) -> str:
+    cleaned = role.strip()
+    return cleaned if cleaned in ALLOWED_ROLES else "teacher_reviewer"
+
+
+def _get_publication_info(conn: sqlite3.Connection, draft_id: str) -> dict[str, Any] | None:
+    pack_row = conn.execute(
+        "SELECT pack_id, latest_version, created_at, updated_at FROM published_packs WHERE draft_id = ?",
+        (draft_id,),
+    ).fetchone()
+    if pack_row is None:
+        return None
+    pack_id = pack_row["pack_id"]
+    latest_version = int(pack_row["latest_version"])
+    versions = _read_version_list(conn, pack_id, latest_version)
+    return {
+        "packId": pack_id,
+        "latestVersion": latest_version,
+        "createdAt": pack_row["created_at"],
+        "updatedAt": pack_row["updated_at"],
+        "versions": versions,
+    }
+
+
+def _read_version_list(
+    conn: sqlite3.Connection, pack_id: str, latest_version: int
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT version, schema_version, created_at, pack_json, asset_manifest_json
+        FROM published_versions
+        WHERE pack_id = ?
+        ORDER BY version DESC
+        """,
+        (pack_id,),
+    ).fetchall()
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        ver = int(row["version"])
+        parsed_pack = json.loads(row["pack_json"])
+        manifest = json.loads(row["asset_manifest_json"])
+        items.append(
+            {
+                "version": ver,
+                "versionTag": parsed_pack["version"],
+                "schemaVersion": row["schema_version"],
+                "createdAt": row["created_at"],
+                "provenance": parsed_pack["provenance"],
+                "isLatest": ver == latest_version,
+                "partCount": len(parsed_pack["diagram"]["parts"]),
+                "assetCount": len(manifest),
+            }
+        )
+    return items
+
+
+def _row_to_detail(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    source = json.loads(row["source_json"])
+    content = json.loads(row["content_json"])
+    approval = json.loads(row["approval_json"]) if row["approval_json"] else None
+    allowed_refs = source.get("allowedEvidenceRefs")
+    validation = check_review_content(content, allowed_evidence_refs=allowed_refs)
+
+    history_rows = conn.execute(
+        """
+        SELECT history_id, revision, action, actor_role, timestamp, before_json, after_json, summary
+        FROM review_history
+        WHERE draft_id = ?
+        ORDER BY revision DESC, history_id DESC
+        """,
+        (row["draft_id"],),
+    ).fetchall()
+
+    history = [
+        {
+            "historyId": h["history_id"],
+            "revision": h["revision"],
+            "action": h["action"],
+            "actorRole": h["actor_role"],
+            "timestamp": h["timestamp"],
+            "before": json.loads(h["before_json"]) if h["before_json"] else None,
+            "after": json.loads(h["after_json"]),
+            "summary": h["summary"],
+        }
+        for h in history_rows
+    ]
+
+    return {
+        "draftId": row["draft_id"],
+        "provenance": row["provenance"],
+        "status": row["status"],
+        "revision": row["revision"],
+        "source": source,
+        "content": content,
+        "approval": approval,
+        "audioValid": bool(row["audio_valid"]),
+        "questionsValid": bool(row["questions_valid"]),
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+        "validation": validation,
+        "history": history,
+        "publication": _get_publication_info(conn, row["draft_id"]),
+    }
+
+
+def list_reviews(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT draft_id, provenance, status, revision, source_json, content_json, updated_at
+            FROM review_drafts
+            ORDER BY updated_at DESC
+            """
+        ).fetchall()
+        summaries: list[dict[str, Any]] = []
+        for row in rows:
+            content = json.loads(row["content_json"])
+            source = json.loads(row["source_json"])
+            summaries.append(
+                {
+                    "draftId": row["draft_id"],
+                    "provenance": row["provenance"],
+                    "status": row["status"],
+                    "revision": row["revision"],
+                    "title": content.get("overviewHi", "")[:80],
+                    "figureRef": source.get("figureRef", ""),
+                    "partCount": len(content.get("parts") or []),
+                    "unresolvedCount": len(content.get("unresolvedItems") or []),
+                    "updatedAt": row["updated_at"],
+                }
+            )
+        return summaries
+
+
+def get_review(draft_id: str, db_path: Path = DB_PATH) -> dict[str, Any]:
+    if not is_stable_id(draft_id):
+        raise ReviewNotFoundError("Invalid draft ID.")
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT * FROM review_drafts WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+        if row is None:
+            raise ReviewNotFoundError(f"Review draft '{draft_id}' not found.")
+        return _row_to_detail(conn, row)
+
+
+def create_review_draft(
+    draft_id: str,
+    provenance: str,
+    source_meta: dict[str, Any],
+    content: dict[str, Any],
+    actor_role: str = "content_author",
+    summary: str = "Created unreviewed draft snapshot.",
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    if not is_stable_id(draft_id):
+        raise ValueError("draft_id must be a language-independent ASCII ID.")
+    init_db(db_path)
+    role = _normalize_role(actor_role)
+    now = _utc_now_iso()
+    source_json = json.dumps(source_meta, ensure_ascii=False)
+    content_json = json.dumps(content, ensure_ascii=False)
+
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            existing = conn.execute(
+                "SELECT * FROM review_drafts WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if existing is not None:
+                detail = _row_to_detail(conn, existing)
+                conn.commit()
+                return detail
+
+            conn.execute(
+                """
+                INSERT INTO review_drafts (
+                    draft_id, provenance, status, revision, source_json,
+                    content_json, approval_json, audio_valid, questions_valid,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'needs_review', 1, ?, ?, NULL, 0, 0, ?, ?)
+                """,
+                (draft_id, provenance, source_json, content_json, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO review_history (
+                    draft_id, revision, action, actor_role, timestamp,
+                    before_json, after_json, summary
+                ) VALUES (?, 1, 'created', ?, ?, NULL, ?, ?)
+                """,
+                (draft_id, role, now, content_json, summary),
+            )
+            row = conn.execute(
+                "SELECT * FROM review_drafts WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            detail = _row_to_detail(conn, row)
+            conn.commit()
+            return detail
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def save_review_revision(
+    draft_id: str,
+    expected_revision: int,
+    content: dict[str, Any],
+    actor_role: str,
+    summary: str = "Edited draft content.",
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Save a new revision with optimistic lock; invalidate approval, audio, and questions."""
+    if not is_stable_id(draft_id):
+        raise ReviewNotFoundError("Invalid draft ID.")
+    init_db(db_path)
+    role = _normalize_role(actor_role)
+    now = _utc_now_iso()
+    after_json = json.dumps(content, ensure_ascii=False)
+
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = conn.execute(
+                "SELECT * FROM review_drafts WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if row is None:
+                raise ReviewNotFoundError(f"Review draft '{draft_id}' not found.")
+
+            current_rev = int(row["revision"])
+            if current_rev != expected_revision:
+                raise RevisionConflictError(
+                    f"Revision conflict: expected {expected_revision}, but server has revision {current_rev}. Reload before saving.",
+                    current_revision=current_rev,
+                )
+
+            next_rev = current_rev + 1
+            before_json = row["content_json"]
+            had_approval = row["approval_json"] is not None
+            next_provenance = (
+                "previously_generated_draft"
+                if row["provenance"] == "reviewed_pack"
+                else row["provenance"]
+            )
+
+            # Any content edit invalidates previous approval, audio clips, and questions.
+            conn.execute(
+                """
+                UPDATE review_drafts
+                SET provenance = ?,
+                    status = 'needs_review',
+                    revision = ?,
+                    content_json = ?,
+                    approval_json = NULL,
+                    audio_valid = 0,
+                    questions_valid = 0,
+                    updated_at = ?
+                WHERE draft_id = ?
+                """,
+                (next_provenance, next_rev, after_json, now, draft_id),
+            )
+            action = "invalidated" if had_approval else "edited"
+            note = summary.strip() or (
+                "Edited previously approved content; approval, audio, and questions invalidated."
+                if had_approval
+                else "Edited draft content."
+            )
+            conn.execute(
+                """
+                INSERT INTO review_history (
+                    draft_id, revision, action, actor_role, timestamp,
+                    before_json, after_json, summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (draft_id, next_rev, action, role, now, before_json, after_json, note),
+            )
+            updated = conn.execute(
+                "SELECT * FROM review_drafts WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            detail = _row_to_detail(conn, updated)
+            conn.commit()
+            return detail
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def _derive_published_traversal(
+    parts: list[dict[str, Any]],
+    connections: list[dict[str, Any]],
+    is_simple_loop: bool,
+) -> list[str]:
+    part_ids = [p["id"] for p in parts]
+    adjacency: dict[str, list[str]] = {pid: [] for pid in part_ids}
+    for conn in connections:
+        src = conn["fromId"]
+        dst = conn["toId"]
+        if src in adjacency and dst in adjacency and src != dst:
+            adjacency[src].append(dst)
+            adjacency[dst].append(src)
+
+    # Start simple series loops at the cell so learners trace cell -> key -> bulb -> ammeter.
+    start_id = part_ids[0]
+    if is_simple_loop:
+        cell = next((p for p in parts if p["kind"] == "cell"), None)
+        if cell is not None:
+            start_id = cell["id"]
+
+    visited: set[str] = set()
+    order: list[str] = []
+
+    def walk(node_id: str) -> None:
+        visited.add(node_id)
+        order.append(node_id)
+        for neighbor_id in adjacency.get(node_id, []):
+            if neighbor_id not in visited:
+                walk(neighbor_id)
+
+    walk(start_id)
+    for pid in sorted(part_ids):
+        if pid not in visited:
+            order.append(pid)
+            visited.add(pid)
+    return order
+
+
+def _stage_display_artwork(
+    source: dict[str, Any],
+    runtime_dir: Path,
+) -> tuple[dict[str, Any], Path] | None:
+    raw_b64 = source.get("cropImageBase64")
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        return None
+    try:
+        png_bytes = base64.b64decode(raw_b64.strip(), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise PublishBlockedError(
+            "Display artwork is not valid base64 PNG data.",
+            validation={"issues": [], "blockingCount": 1, "canPublish": False},
+        ) from exc
+    if len(png_bytes) == 0 or len(png_bytes) > MAX_PUBLISHED_ASSET_BYTES:
+        raise PublishBlockedError(
+            "Display artwork exceeds the 4 MiB published asset limit.",
+            validation={"issues": [], "blockingCount": 1, "canPublish": False},
+        )
+    try:
+        read_png_dimensions(png_bytes)
+    except ValueError as exc:
+        raise PublishBlockedError(
+            f"Display artwork rejected: {exc}",
+            validation={"issues": [], "blockingCount": 1, "canPublish": False},
+        ) from exc
+
+    asset_id = f"asset_{secrets.token_hex(8)}"
+    sha256 = hashlib.sha256(png_bytes).hexdigest()
+    published_dir = runtime_dir / PUBLISHED_ASSETS_SUBDIR
+    published_dir.mkdir(parents=True, exist_ok=True)
+    target_path = published_dir / f"{asset_id}.png"
+    temp_path = published_dir / f".{asset_id}.tmp"
+    temp_path.write_bytes(png_bytes)
+    os.replace(temp_path, target_path)
+
+    return (
+        {
+            "assetId": asset_id,
+            "mediaType": "image/png",
+            "sha256": sha256,
+            "storageRel": f"{PUBLISHED_ASSETS_SUBDIR}/{asset_id}.png",
+        },
+        target_path,
+    )
+
+
+def _build_public_snapshot(
+    pack_id: str,
+    version: int,
+    source: dict[str, Any],
+    content: dict[str, Any],
+    asset_info: dict[str, Any] | None,
+) -> tuple[LessonPack, list[dict[str, Any]]]:
+    """Project strictly public, reviewed educational data into an immutable LessonPack."""
+    edition = str(source.get("edition") or "").strip()
+    is_synthetic_fixture = edition == "simulated-fault-fixture"
+    raw_page = source.get("sourcePage")
+    source_page = int(raw_page) if isinstance(raw_page, int) and raw_page >= 1 else None
+    printed_page = str(source.get("printedPage") or "").strip() or None
+    figure_ref = str(source.get("figureRef") or "").strip() or None
+
+    if is_synthetic_fixture:
+        chapter = "सिमुलेटेड परीक्षण प्रकरण (NCERT PDF नहीं)"
+        public_source = "Synthetic fault-demo fixture (human-reviewed for testing; not from NCERT PDF)."
+    else:
+        chapter = "कक्षा 10 विज्ञान · अध्याय 11: विद्युत"
+        parts_desc = ["Teacher-supplied local PDF"]
+        if source_page is not None:
+            parts_desc.append(f"PDF page {source_page}")
+        if printed_page:
+            parts_desc.append(f"printed page {printed_page}")
+        if figure_ref:
+            parts_desc.append(f"Figure {figure_ref}")
+        public_source = " · ".join(parts_desc)
+
+    parts = content.get("parts") or []
+    connections = content.get("connections") or []
+    part_names_hi = {str(p["id"]): str(p["nameHi"]).strip() for p in parts}
+
+    simple_loop = evaluate_simple_loop_eligibility(parts, connections)
+    # Use authorised raster overlays whenever artwork is permitted so no wire routes are invented.
+    if asset_info is not None:
+        layout_mode = "authorised_raster"
+    elif simple_loop["simulationEligible"]:
+        layout_mode = "simple_series_loop"
+    else:
+        layout_mode = "accessible_list_only"
+
+    traversal = _derive_published_traversal(
+        parts,
+        connections,
+        is_simple_loop=(layout_mode == "simple_series_loop"),
+    )
+
+    public_parts = [
+        {
+            "id": str(p["id"]).strip(),
+            "kind": str(p["kind"]).strip(),
+            "nameHi": str(p["nameHi"]).strip(),
+            "nameEn": str(p["nameEn"]).strip(),
+            "explanationHi": str(p["inferredPurposeHi"]).strip(),
+            "box": [float(c) for c in p["box"]],
+        }
+        for p in parts
+    ]
+    public_links = [
+        {
+            "id": str(conn["id"]).strip(),
+            "fromId": str(conn["fromId"]).strip(),
+            "toId": str(conn["toId"]).strip(),
+            "labelHi": (
+                str(conn.get("descriptionHi") or "").strip()
+                or f"{part_names_hi.get(str(conn['fromId']), '')} से {part_names_hi.get(str(conn['toId']), '')} तक"
+            ),
+        }
+        for conn in connections
+    ]
+
+    ref_parts = [f"Chapter: {chapter}"]
+    if source_page is not None:
+        ref_parts.append(f"PDF page {source_page}")
+    if printed_page:
+        ref_parts.append(f"Printed page {printed_page}")
+    if figure_ref:
+        ref_parts.append(f"Figure {figure_ref}")
+    evidence = [
+        {
+            "id": f"ev_v{version}_source",
+            "claimHi": "यह पाठ मानव समीक्षक द्वारा स्रोत से मिलाकर स्वीकृत किया गया है।",
+            "reference": " · ".join(ref_parts),
+        }
+    ]
+
+    version_tag = f"{version}.0.0"
+    public_assets: list[dict[str, Any]] | None = None
+    manifest: list[dict[str, Any]] = []
+    if asset_info is not None:
+        asset_id = asset_info["assetId"]
+        asset_path = f"/api/packs/{pack_id}/versions/{version}/assets/{asset_id}"
+        alt_hi = (
+            f"समीक्षित आरेख (चित्र {figure_ref})"
+            if figure_ref
+            else f"समीक्षित आरेख (PDF पृष्ठ {source_page or 1})"
+        )
+        public_assets = [
+            {
+                "id": asset_id,
+                "kind": "image",
+                "path": asset_path,
+                "altHi": alt_hi,
+                "mediaType": asset_info["mediaType"],
+                "sha256": asset_info["sha256"],
+                "version": version_tag,
+            }
+        ]
+        manifest.append(
+            {
+                "assetId": asset_id,
+                "kind": "image",
+                "mediaType": asset_info["mediaType"],
+                "sha256": asset_info["sha256"],
+                "path": asset_path,
+                "version": version_tag,
+            }
+        )
+
+    title_hi = (
+        f"समीक्षित विद्युत आरेख (चित्र {figure_ref})"
+        if figure_ref
+        else (
+            "समीक्षित परीक्षण परिपथ"
+            if is_synthetic_fixture
+            else f"समीक्षित विद्युत आरेख (पृष्ठ {source_page or 1})"
+        )
+    )
+    title_en = (
+        f"Reviewed Vidyut Diagram (Figure {figure_ref})"
+        if figure_ref
+        else (
+            "Reviewed Test Circuit"
+            if is_synthetic_fixture
+            else f"Reviewed Vidyut Diagram (Page {source_page or 1})"
+        )
+    )
+
+    # Strictly validate the projected public pack — rejects any stray draft/review/path field.
+    pack = LessonPack.model_validate(
+        {
+            "id": pack_id,
+            "schemaVersion": "1.0",
+            "version": version_tag,
+            "titleHi": title_hi,
+            "titleEn": title_en,
+            "source": public_source,
+            "provenance": "reviewed_pack",
+            "overviewHi": str(content["overviewHi"]).strip(),
+            "chapter": chapter,
+            "sourcePage": source_page,
+            "printedPage": printed_page,
+            "figureRef": figure_ref,
+            "reviewStatus": "human_reviewed",
+            "isOriginalDemo": False,
+            "diagram": {
+                "id": f"diagram_{pack_id}_v{version}",
+                "titleHi": title_hi,
+                "altHi": f"{title_hi} — {len(public_parts)} समीक्षित भाग और {len(public_links)} सत्यापित जुड़ाव।",
+                "layoutMode": layout_mode,
+                "parts": public_parts,
+                "links": public_links,
+                "traversal": traversal,
+            },
+            "graph": None,
+            "equation": None,
+            "practice": None,
+            "evidence": evidence,
+            "assets": public_assets,
+        }
+    )
+    return pack, manifest
+
+
+def publish_review(
+    draft_id: str,
+    expected_revision: int,
+    actor_role: str,
+    checklist: dict[str, bool],
+    note: str = "",
+    allow_display_artwork: bool = False,
+    runtime_dir: Path = RUNTIME_DIR,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Atomically promote a draft to an immutable versioned reviewed pack."""
+    if not is_stable_id(draft_id):
+        raise ReviewNotFoundError("Invalid draft ID.")
+    init_db(db_path)
+    role = _normalize_role(actor_role)
+    now = _utc_now_iso()
+
+    required_keys = (
+        "confirmedLabels",
+        "confirmedRelationships",
+        "confirmedWirePaths",
+        "confirmedExplanations",
+    )
+    missing_checks = [key for key in required_keys if not checklist.get(key)]
+    staged_asset_path: Path | None = None
+
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = conn.execute(
+                "SELECT * FROM review_drafts WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if row is None:
+                raise ReviewNotFoundError(f"Review draft '{draft_id}' not found.")
+
+            current_rev = int(row["revision"])
+            if current_rev != expected_revision:
+                raise RevisionConflictError(
+                    f"Revision conflict: expected {expected_revision}, but server has revision {current_rev}.",
+                    current_revision=current_rev,
+                )
+
+            source = json.loads(row["source_json"])
+            content = json.loads(row["content_json"])
+            validation = check_review_content(
+                content, allowed_evidence_refs=source.get("allowedEvidenceRefs")
+            )
+            if not validation["canPublish"]:
+                raise PublishBlockedError(
+                    f"Cannot publish: {validation['blockingCount']} blocking issue(s) or unresolved item(s) remain.",
+                    validation=validation,
+                )
+            if missing_checks:
+                raise PublishBlockedError(
+                    f"Human visual comparison checklist incomplete: missing {', '.join(missing_checks)}.",
+                    validation=validation,
+                )
+
+            # Reuse the opaque pack ID across versions so learner URLs stay stable across v1/v2.
+            existing_pack = conn.execute(
+                "SELECT pack_id, latest_version FROM published_packs WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if existing_pack is None:
+                pack_id = f"pack_{secrets.token_hex(8)}"
+                next_version = 1
+            else:
+                pack_id = existing_pack["pack_id"]
+                max_row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) AS max_ver FROM published_versions WHERE pack_id = ?",
+                    (pack_id,),
+                ).fetchone()
+                next_version = int(max_row["max_ver"]) + 1
+
+            asset_info: dict[str, Any] | None = None
+            if allow_display_artwork:
+                staged = _stage_display_artwork(source, runtime_dir=runtime_dir)
+                if staged is not None:
+                    asset_info, staged_asset_path = staged
+
+            try:
+                snapshot_pack, manifest = _build_public_snapshot(
+                    pack_id=pack_id,
+                    version=next_version,
+                    source=source,
+                    content=content,
+                    asset_info=asset_info,
+                )
+            except Exception as exc:
+                raise PublishBlockedError(
+                    f"Could not build valid public lesson pack: {exc}",
+                    validation=validation,
+                ) from exc
+
+            pack_json = snapshot_pack.model_dump_json()
+            manifest_json = json.dumps(manifest, ensure_ascii=False)
+
+            if existing_pack is None:
+                conn.execute(
+                    """
+                    INSERT INTO published_packs (pack_id, draft_id, latest_version, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (pack_id, draft_id, next_version, now, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE published_packs
+                    SET latest_version = ?, updated_at = ?
+                    WHERE pack_id = ?
+                    """,
+                    (next_version, now, pack_id),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO published_versions (
+                    pack_id, version, schema_version, created_at, pack_json, asset_manifest_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pack_id,
+                    next_version,
+                    snapshot_pack.schemaVersion,
+                    now,
+                    pack_json,
+                    manifest_json,
+                ),
+            )
+
+            if asset_info is not None:
+                conn.execute(
+                    """
+                    INSERT INTO published_assets (
+                        pack_id, version, asset_id, media_type, sha256, storage_rel
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pack_id,
+                        next_version,
+                        asset_info["assetId"],
+                        asset_info["mediaType"],
+                        asset_info["sha256"],
+                        asset_info["storageRel"],
+                    ),
+                )
+
+            next_rev = current_rev + 1
+            approval = {
+                "actorRole": role,
+                "timestamp": now,
+                "approvedRevision": next_rev,
+                "publishedPackId": pack_id,
+                "publishedVersion": next_version,
+                "checklist": {key: True for key in required_keys},
+                "allowDisplayArtwork": bool(asset_info is not None),
+                "note": note.strip(),
+                "ruleNote": "A rule pass cannot establish visual truth; approved by human comparison.",
+            }
+            approval_json = json.dumps(approval, ensure_ascii=False)
+            conn.execute(
+                """
+                UPDATE review_drafts
+                SET provenance = 'reviewed_pack',
+                    status = 'published',
+                    revision = ?,
+                    approval_json = ?,
+                    audio_valid = 1,
+                    questions_valid = 1,
+                    updated_at = ?
+                WHERE draft_id = ?
+                """,
+                (next_rev, approval_json, now, draft_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO review_history (
+                    draft_id, revision, action, actor_role, timestamp,
+                    before_json, after_json, summary
+                ) VALUES (?, ?, 'published', ?, ?, ?, ?, ?)
+                """,
+                (
+                    draft_id,
+                    next_rev,
+                    role,
+                    now,
+                    row["content_json"],
+                    row["content_json"],
+                    note.strip()
+                    or f"Published immutable reviewed pack {pack_id} v{next_version}.",
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM review_drafts WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            detail = _row_to_detail(conn, updated)
+            conn.commit()
+            return detail
+        except Exception:
+            conn.rollback()
+            if staged_asset_path is not None:
+                staged_asset_path.unlink(missing_ok=True)
+            raise
+
+
+def revert_published_pack_latest(
+    pack_id: str,
+    target_version: int,
+    actor_role: str = "teacher_reviewer",
+    note: str = "",
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Repoint latest_version to a previously approved immutable version without rewriting it."""
+    if not is_stable_id(pack_id) or target_version < 1:
+        raise PackNotFoundError("Invalid pack ID or target version.")
+    if not db_path.exists():
+        raise PackNotFoundError(f"Published pack '{pack_id}' not found.")
+    role = _normalize_role(actor_role)
+    now = _utc_now_iso()
+
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            pack_row = conn.execute(
+                "SELECT pack_id, draft_id, latest_version, created_at FROM published_packs WHERE pack_id = ?",
+                (pack_id,),
+            ).fetchone()
+            if pack_row is None:
+                raise PackNotFoundError(f"Published pack '{pack_id}' not found.")
+
+            target_row = conn.execute(
+                "SELECT version FROM published_versions WHERE pack_id = ? AND version = ?",
+                (pack_id, target_version),
+            ).fetchone()
+            if target_row is None:
+                raise PackNotFoundError(
+                    f"Version {target_version} does not exist for pack '{pack_id}'."
+                )
+
+            previous_latest = int(pack_row["latest_version"])
+            conn.execute(
+                "UPDATE published_packs SET latest_version = ?, updated_at = ? WHERE pack_id = ?",
+                (target_version, now, pack_id),
+            )
+            draft_row = conn.execute(
+                "SELECT revision, content_json FROM review_drafts WHERE draft_id = ?",
+                (pack_row["draft_id"],),
+            ).fetchone()
+            if draft_row is not None:
+                summary = (
+                    note.strip()
+                    or f"Reverted latest pointer for {pack_id} from v{previous_latest} to v{target_version} (versions unchanged)."
+                )
+                conn.execute(
+                    """
+                    INSERT INTO review_history (
+                        draft_id, revision, action, actor_role, timestamp,
+                        before_json, after_json, summary
+                    ) VALUES (?, ?, 'reverted_latest', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pack_row["draft_id"],
+                        int(draft_row["revision"]),
+                        role,
+                        now,
+                        draft_row["content_json"],
+                        draft_row["content_json"],
+                        summary,
+                    ),
+                )
+            versions = _read_version_list(conn, pack_id, target_version)
+            conn.commit()
+            return {
+                "packId": pack_id,
+                "latestVersion": target_version,
+                "previousLatestVersion": previous_latest,
+                "createdAt": pack_row["created_at"],
+                "updatedAt": now,
+                "versions": versions,
+            }
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def list_published_pack_summaries(db_path: Path = DB_PATH) -> list[PackSummary]:
+    """Return strictly public summaries of each published pack at its latest pointer."""
+    if not db_path.exists():
+        return []
+    with closing(_connect(db_path)) as conn:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'published_packs'"
+        ).fetchone()
+        if table_exists is None:
+            return []
+        rows = conn.execute(
+            """
+            SELECT p.pack_id, p.latest_version, v.pack_json
+            FROM published_packs p
+            JOIN published_versions v
+              ON v.pack_id = p.pack_id AND v.version = p.latest_version
+            ORDER BY p.updated_at DESC, p.pack_id ASC
+            """
+        ).fetchall()
+    summaries: list[PackSummary] = []
+    for row in rows:
+        pack = LessonPack.model_validate(json.loads(row["pack_json"]))
+        summaries.append(
+            PackSummary(
+                id=pack.id,
+                schemaVersion=pack.schemaVersion,
+                version=pack.version,
+                titleHi=pack.titleHi,
+                titleEn=pack.titleEn,
+                source=pack.source,
+                provenance=pack.provenance,
+                overviewHi=pack.overviewHi,
+                partCount=len(pack.diagram.parts),
+                latestVersion=int(row["latest_version"]),
+                isOriginalDemo=False,
+                chapter=pack.chapter,
+                sourcePage=pack.sourcePage,
+                printedPage=pack.printedPage,
+                figureRef=pack.figureRef,
+                reviewStatus=pack.reviewStatus,
+            )
+        )
+    return summaries
+
+
+def get_published_pack(
+    pack_id: str,
+    version: int | None = None,
+    db_path: Path = DB_PATH,
+) -> LessonPack:
+    """Return an immutable published LessonPack (latest pointer when version is omitted)."""
+    if not is_stable_id(pack_id) or (version is not None and version < 1):
+        raise PackNotFoundError(f"Lesson pack '{pack_id}' not found.")
+    if not db_path.exists():
+        raise PackNotFoundError(f"Lesson pack '{pack_id}' not found.")
+    with closing(_connect(db_path)) as conn:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'published_packs'"
+        ).fetchone()
+        if table_exists is None:
+            raise PackNotFoundError(f"Lesson pack '{pack_id}' not found.")
+        if version is None:
+            row = conn.execute(
+                """
+                SELECT v.pack_json
+                FROM published_packs p
+                JOIN published_versions v
+                  ON v.pack_id = p.pack_id AND v.version = p.latest_version
+                WHERE p.pack_id = ?
+                """,
+                (pack_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT pack_json FROM published_versions WHERE pack_id = ? AND version = ?",
+                (pack_id, version),
+            ).fetchone()
+    if row is None:
+        raise PackNotFoundError(f"Lesson pack '{pack_id}' not found.")
+    return LessonPack.model_validate(json.loads(row["pack_json"]))
+
+
+def list_published_pack_versions(
+    pack_id: str, db_path: Path = DB_PATH
+) -> list[dict[str, Any]]:
+    if not is_stable_id(pack_id) or not db_path.exists():
+        raise PackNotFoundError(f"Lesson pack '{pack_id}' not found.")
+    with closing(_connect(db_path)) as conn:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'published_packs'"
+        ).fetchone()
+        if table_exists is None:
+            raise PackNotFoundError(f"Lesson pack '{pack_id}' not found.")
+        pack_row = conn.execute(
+            "SELECT latest_version FROM published_packs WHERE pack_id = ?",
+            (pack_id,),
+        ).fetchone()
+        if pack_row is None:
+            raise PackNotFoundError(f"Lesson pack '{pack_id}' not found.")
+        return _read_version_list(conn, pack_id, int(pack_row["latest_version"]))
+
+
+def get_published_asset_bytes(
+    pack_id: str,
+    version: int,
+    asset_id: str,
+    runtime_dir: Path = RUNTIME_DIR,
+    db_path: Path = DB_PATH,
+) -> tuple[bytes, str]:
+    """Serve only an allowlisted asset bound to an exact published (pack_id, version, asset_id)."""
+    if not is_stable_id(pack_id) or not is_stable_id(asset_id) or version < 1:
+        raise PackNotFoundError("Asset not found.")
+    if not db_path.exists():
+        raise PackNotFoundError("Asset not found.")
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            """
+            SELECT media_type, sha256, storage_rel
+            FROM published_assets
+            WHERE pack_id = ? AND version = ? AND asset_id = ?
+            """,
+            (pack_id, version, asset_id),
+        ).fetchone()
+    if row is None:
+        raise PackNotFoundError("Asset not found.")
+
+    allowed_root = (runtime_dir / PUBLISHED_ASSETS_SUBDIR).resolve()
+    candidate = (runtime_dir / row["storage_rel"]).resolve()
+    # Defense against path traversal even if SQLite storage_rel were tampered with.
+    if allowed_root not in candidate.parents or not candidate.is_file():
+        raise PackNotFoundError("Asset not found.")
+
+    data = candidate.read_bytes()
+    if hashlib.sha256(data).hexdigest() != row["sha256"]:
+        raise PackNotFoundError("Asset integrity check failed.")
+    return data, str(row["media_type"])
+
+
+def seed_fault_demo_draft(db_path: Path = DB_PATH) -> dict[str, Any]:
+    """Seed a synthetic fault-demonstration draft with one deliberate incorrect link."""
+    source_meta = {
+        "sourceDocId": "synthetic_fault_fixture",
+        "sourcePage": 1,
+        "printedPage": "N/A (synthetic test fixture)",
+        "figureRef": "FAULT-DEMO-1",
+        "edition": "simulated-fault-fixture",
+        "modelTag": "none (hand-authored test fixture)",
+        "cropHashSha256": "synthetic-no-pdf-crop",
+        "allowedEvidenceRefs": ["fixture:fault_demo"],
+    }
+    content = {
+        "diagramStatus": "circuit_detected",
+        "overviewHi": "यह एक सिमुलेटेड दोष परीक्षण ड्राफ्ट है। इसमें तार 2 जानबूझकर गलत जोड़ा गया है ताकि समीक्षक उसे सुधार सके।",
+        "parts": [
+            {
+                "id": "cell_1",
+                "nameHi": "विद्युत सेल",
+                "nameEn": "Electric cell",
+                "kind": "cell",
+                "observedAppearance": "Top-left cell symbol placeholder.",
+                "inferredPurposeHi": "परिपथ में विभवांतर बनाता है।",
+                "box": [0.08, 0.14, 0.3, 0.2],
+                "evidenceRefs": ["fixture:fault_demo"],
+            },
+            {
+                "id": "key_1",
+                "nameHi": "बंद कुंजी",
+                "nameEn": "Closed key",
+                "kind": "switch",
+                "observedAppearance": "Top-right closed key placeholder.",
+                "inferredPurposeHi": "बंद रहने पर परिपथ पूरा करती है।",
+                "box": [0.62, 0.14, 0.3, 0.2],
+                "evidenceRefs": ["fixture:fault_demo"],
+            },
+            {
+                "id": "bulb_1",
+                "nameHi": "विद्युत बल्ब",
+                "nameEn": "Electric bulb",
+                "kind": "bulb",
+                "observedAppearance": "Bottom-right bulb placeholder.",
+                "inferredPurposeHi": "विद्युत ऊर्जा को प्रकाश में बदलता है।",
+                "box": [0.62, 0.64, 0.3, 0.2],
+                "evidenceRefs": ["fixture:fault_demo"],
+            },
+            {
+                "id": "ammeter_1",
+                "nameHi": "एमीटर",
+                "nameEn": "Ammeter",
+                "kind": "ammeter",
+                "observedAppearance": "Bottom-left ammeter placeholder.",
+                "inferredPurposeHi": "एमीटर विद्युत धारा मापता है।",
+                "box": [0.08, 0.64, 0.3, 0.2],
+                "evidenceRefs": ["fixture:fault_demo"],
+            },
+        ],
+        "connections": [
+            {
+                "id": "wire_1",
+                "fromId": "cell_1",
+                "toId": "key_1",
+                "descriptionHi": "तार 1: सेल से बंद कुंजी तक",
+                "certainty": "observed",
+                "evidenceRefs": ["fixture:fault_demo"],
+            },
+            {
+                "id": "wire_2",
+                "fromId": "key_1",
+                "toId": "ammeter_1",
+                "descriptionHi": "गलत तार 2: बंद कुंजी से सीधे एमीटर तक (बल्ब छूट गया)",
+                "certainty": "uncertain",
+                "evidenceRefs": ["fixture:fault_demo"],
+            },
+            {
+                "id": "wire_3",
+                "fromId": "bulb_1",
+                "toId": "ammeter_1",
+                "descriptionHi": "तार 3: बल्ब से एमीटर तक",
+                "certainty": "observed",
+                "evidenceRefs": ["fixture:fault_demo"],
+            },
+            {
+                "id": "wire_4",
+                "fromId": "ammeter_1",
+                "toId": "cell_1",
+                "descriptionHi": "तार 4: एमीटर से सेल तक",
+                "certainty": "observed",
+                "evidenceRefs": ["fixture:fault_demo"],
+            },
+        ],
+        "unresolvedItems": [
+            "Fault fixture: verify wire_2 endpoint (currently bypasses bulb_1 to ammeter_1)."
+        ],
+    }
+    return create_review_draft(
+        draft_id=FAULT_DEMO_ID,
+        provenance="simulated_test_data",
+        source_meta=source_meta,
+        content=content,
+        actor_role="content_author",
+        summary="Seeded synthetic fault-demo fixture with deliberate incorrect link (wire_2).",
+        db_path=db_path,
+    )

@@ -348,3 +348,423 @@ test("studio draft controls support generate, bypass cache, and failure recovery
   await expect(page.getByText(/previous draft below is still available/i)).toBeVisible();
   await expect(page.getByText(/एक सेल दिखाई दे रहा है।/)).toBeVisible();
 });
+
+test("human review workspace fixes a faulty link, tracks history, and gates publish", async ({
+  page,
+}) => {
+  const initialReview = {
+    draftId: "fault_demo_bad_link",
+    provenance: "simulated_test_data",
+    status: "needs_review",
+    revision: 1,
+    source: {
+      sourceDocId: "synthetic_fault_fixture",
+      sourcePage: 1,
+      figureRef: "FAULT-DEMO-1",
+      edition: "simulated-fault-fixture",
+      allowedEvidenceRefs: ["fixture:fault_demo"],
+    },
+    content: {
+      diagramStatus: "circuit_detected",
+      overviewHi: "Fault demo overview",
+      parts: [
+        {
+          id: "cell_1",
+          nameHi: "विद्युत सेल",
+          nameEn: "Electric cell",
+          kind: "cell",
+          observedAppearance: "Cell",
+          inferredPurposeHi: "विभवांतर बनाता है।",
+          box: [0.08, 0.14, 0.3, 0.2],
+          evidenceRefs: ["fixture:fault_demo"],
+        },
+        {
+          id: "key_1",
+          nameHi: "बंद कुंजी",
+          nameEn: "Closed key",
+          kind: "switch",
+          observedAppearance: "Key",
+          inferredPurposeHi: "परिपथ पूरा करती है।",
+          box: [0.62, 0.14, 0.3, 0.2],
+          evidenceRefs: ["fixture:fault_demo"],
+        },
+        {
+          id: "bulb_1",
+          nameHi: "विद्युत बल्ब",
+          nameEn: "Electric bulb",
+          kind: "bulb",
+          observedAppearance: "Bulb",
+          inferredPurposeHi: "प्रकाश देता है।",
+          box: [0.62, 0.64, 0.3, 0.2],
+          evidenceRefs: ["fixture:fault_demo"],
+        },
+        {
+          id: "ammeter_1",
+          nameHi: "एमीटर",
+          nameEn: "Ammeter",
+          kind: "ammeter",
+          observedAppearance: "Ammeter",
+          inferredPurposeHi: "धारा मापता है।",
+          box: [0.08, 0.64, 0.3, 0.2],
+          evidenceRefs: ["fixture:fault_demo"],
+        },
+      ],
+      connections: [
+        {
+          id: "wire_1",
+          fromId: "cell_1",
+          toId: "key_1",
+          descriptionHi: "तार 1",
+          certainty: "observed",
+          evidenceRefs: ["fixture:fault_demo"],
+        },
+        {
+          id: "wire_2",
+          fromId: "key_1",
+          toId: "ammeter_1",
+          descriptionHi: "गलत तार 2",
+          certainty: "uncertain",
+          evidenceRefs: ["fixture:fault_demo"],
+        },
+      ],
+      unresolvedItems: ["Verify wire_2 endpoint"],
+    },
+    approval: null,
+    audioValid: false,
+    questionsValid: false,
+    validation: {
+      issues: [
+        {
+          code: "unresolved_item",
+          severity: "error",
+          field: "unresolvedItems",
+          targetId: "unresolved_0",
+          message: "Unresolved item must be resolved before publish: Verify wire_2 endpoint",
+        },
+      ],
+      blockingCount: 1,
+      warningCount: 0,
+      canPublish: false,
+      simpleLoop: {
+        simulationEligible: false,
+        viewMode: "accessible_list_only",
+        reasons: ["Every part must have exactly 2 wire connections (degree 2)."],
+        ruleNote: "A line crossing does not prove a junction, and a rule pass cannot establish visual truth.",
+      },
+    },
+    history: [
+      {
+        historyId: 1,
+        revision: 1,
+        action: "created",
+        actorRole: "content_author",
+        timestamp: "2026-12-26T12:00:00+00:00",
+        before: null,
+        after: {},
+        summary: "Seeded fault demo.",
+      },
+    ],
+  };
+
+  await page.route("**/api/studio/reviews/fault-demo", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(initialReview),
+    });
+  });
+  await page.route("**/api/studio/reviews/fault_demo_bad_link", async (route) => {
+    const body = route.request().postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...initialReview,
+        revision: 2,
+        content: body.content,
+        validation: {
+          ...initialReview.validation,
+          issues: [],
+          blockingCount: 0,
+          canPublish: true,
+        },
+        history: [
+          {
+            historyId: 2,
+            revision: 2,
+            action: "edited",
+            actorRole: body.actorRole,
+            timestamp: "2026-12-26T12:01:00+00:00",
+            before: initialReview.content,
+            after: body.content,
+            summary: body.summary,
+          },
+          ...initialReview.history,
+        ],
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "शिक्षक स्टूडियो" }).click();
+  await page.getByLabel(/Local presenter token/).fill("ephemeral-test-token-value-123456");
+  await page.getByRole("button", { name: "Open fault demo (wrong link)" }).click();
+
+  await expect(page.getByText(/Viewable without simulation/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Publish as reviewed pack" })).toBeDisabled();
+
+  await page.locator("#conn\\:wire_2\\:toId").selectOption("bulb_1");
+  await page.getByRole("button", { name: "Mark resolved" }).click();
+  await page.getByRole("button", { name: /Save revision/ }).click();
+
+  await expect(page.getByText(/Saved revision 2/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Publish as reviewed pack" })).toBeDisabled();
+  for (const box of await page.locator('.review-checkbox-row input[type="checkbox"]').all()) {
+    await box.check();
+  }
+  await expect(page.getByRole("button", { name: "Publish as reviewed pack" })).toBeEnabled();
+});
+
+function buildMinimalPdfBuffer(label = "NCERT Ch 11 Vidyut 11.1") {
+  const stream = `BT /F1 18 Tf 72 720 Td (${label}) Tj ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [5 0 R] /Count 1 >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${Buffer.byteLength(stream, "latin1")} >>\nstream\n${stream}\nendstream`,
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [0];
+  objects.forEach((body, idx) => {
+    offsets.push(Buffer.byteLength(pdf, "latin1"));
+    pdf += `${idx + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xrefPos = Buffer.byteLength(pdf, "latin1");
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i += 1) {
+    pdf += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  return Buffer.from(pdf, "latin1");
+}
+
+test("publishes real cropped draft v1/v2, denies unauthenticated studio access, and reverts latest", async ({
+  browser,
+  page,
+  request,
+}) => {
+  const studioToken = process.env.E2E_STUDIO_TOKEN;
+  expect(studioToken && studioToken.length >= 24).toBeTruthy();
+  const authHeaders = { Authorization: `Bearer ${studioToken}` };
+
+  // 1) Upload real minimal PDF and extract a real crop via the real FastAPI + pypdfium2 worker.
+  const uploadRes = await request.post("/api/studio/documents", {
+    headers: authHeaders,
+    multipart: {
+      file: {
+        name: "ncert_demo.pdf",
+        mimeType: "application/pdf",
+        buffer: buildMinimalPdfBuffer("Vidyut Fig 11.1"),
+      },
+    },
+  });
+  expect(uploadRes.status()).toBe(200);
+  const { docId } = await uploadRes.json();
+
+  const cropRes = await request.post(`/api/studio/documents/${docId}/crop`, {
+    headers: authHeaders,
+    data: { pageNumber: 1, box: [0.05, 0.05, 0.6, 0.3] },
+  });
+  expect(cropRes.status()).toBe(200);
+  const cropData = await cropRes.json();
+  expect(cropData.imageBase64.length).toBeGreaterThan(20);
+
+  // Confirm live Ollama is honestly unavailable (503) or returns a real draft (200).
+  const liveAttempt = await request.post("/api/studio/drafts", {
+    headers: authHeaders,
+    data: {
+      docId,
+      pageNumber: 1,
+      box: [0.05, 0.05, 0.6, 0.3],
+      nearbyContext: "विद्युत सेल और बल्ब",
+      bypassCache: false,
+    },
+  });
+  expect([200, 503]).toContain(liveAttempt.status());
+
+  // Seed an unreviewed 2-part unfamiliar diagram carrying the real cropped PNG into the fresh DB.
+  const draftId = "e2e_crop_review";
+  const createRes = await request.post("/api/studio/reviews/from-draft", {
+    headers: authHeaders,
+    data: {
+      draftId,
+      provenance: "previously_generated_draft",
+      source: {
+        sourceDocId: docId,
+        sourcePage: 1,
+        printedPage: "196",
+        figureRef: "11.1",
+        edition: "local-upload",
+        modelTag: "simulated-no-ollama",
+        cropHashSha256: "b".repeat(64),
+        allowedEvidenceRefs: ["crop:p1"],
+        cropImageBase64: cropData.imageBase64,
+      },
+      content: {
+        diagramStatus: "circuit_detected",
+        overviewHi: "इस क्रॉप में दो भाग एक तार से जुड़े हैं।",
+        parts: [
+          {
+            id: "cell_1",
+            nameHi: "विद्युत सेल",
+            nameEn: "Electric cell",
+            kind: "cell",
+            observedAppearance: "दो समानांतर रेखाएँ।",
+            inferredPurposeHi: "परिपथ में विभवांतर बनाता है।",
+            box: [0.1, 0.2, 0.25, 0.35],
+            evidenceRefs: ["crop:p1"],
+          },
+          {
+            id: "bulb_1",
+            nameHi: "विद्युत बल्ब",
+            nameEn: "Electric bulb",
+            kind: "bulb",
+            observedAppearance: "वृत्त और फिलामेंट।",
+            inferredPurposeHi: "धारा गुजरने पर प्रकाश देता है।",
+            box: [0.6, 0.2, 0.25, 0.35],
+            evidenceRefs: ["crop:p1"],
+          },
+        ],
+        connections: [
+          {
+            id: "conn_1",
+            fromId: "cell_1",
+            toId: "bulb_1",
+            descriptionHi: "तार 1: ऊपर से जोड़ने वाला तार",
+            certainty: "observed",
+            evidenceRefs: ["crop:p1"],
+          },
+        ],
+        unresolvedItems: [],
+      },
+    },
+  });
+  expect(createRes.status()).toBe(200);
+
+  // 2) Teacher context: open Studio, rename part for v1, permit display artwork, publish v1.
+  await page.goto("/");
+  await page.getByRole("button", { name: "शिक्षक स्टूडियो" }).click();
+  await page.getByLabel(/Local presenter token/).fill(studioToken);
+  await page.getByRole("button", { name: "Load saved reviews" }).click();
+  await page.getByRole("button", { name: "Open review" }).first().click();
+
+  await page.locator("#part\\:cell_1\\:nameHi").fill("बैटरी सेल v1");
+  await page.locator("#part\\:cell_1\\:nameEn").fill("Battery cell v1");
+  await page.getByRole("button", { name: /Save revision/ }).click();
+  await expect(page.getByText(/Saved revision 2/)).toBeVisible();
+
+  for (const box of await page.locator('.review-checkbox-row input[type="checkbox"]').all()) {
+    await box.check();
+  }
+  await page.getByRole("button", { name: "Publish as reviewed pack" }).click();
+  await expect(page.getByText(/Published immutable pack pack_/)).toBeVisible();
+
+  const openLearnerLink = page.getByRole("link", { name: "Open as learner" });
+  const learnerHref = await openLearnerLink.getAttribute("href");
+  expect(learnerHref).toMatch(/^\/\?pack=pack_[0-9a-f]{16}$/);
+  expect(learnerHref).not.toContain(studioToken);
+
+  // 3) Second fresh browser context WITHOUT any credentials or Studio token.
+  const learnerContext = await browser.newContext();
+  try {
+    const deniedRes = await learnerContext.request.get("http://127.0.0.1:5174/api/studio/reviews");
+    expect(deniedRes.status()).toBe(401);
+
+    const learnerPage = await learnerContext.newPage();
+    await learnerPage.addInitScript(() => {
+      window.__learnerSpoken = [];
+      class MockUtterance {
+        constructor(text) {
+          this.text = text;
+        }
+      }
+      Object.defineProperty(window, "SpeechSynthesisUtterance", {
+        value: MockUtterance,
+        configurable: true,
+      });
+      Object.defineProperty(window, "speechSynthesis", {
+        value: {
+          getVoices: () => [{ name: "Test Hindi", lang: "hi-IN", default: true }],
+          speak: (u) => window.__learnerSpoken.push(u.text),
+          cancel: () => {},
+          pause: () => {},
+          resume: () => {},
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        },
+        configurable: true,
+      });
+    });
+
+    await learnerPage.goto(learnerHref);
+    await expect(learnerPage.locator(".provenance-badge")).toContainText("समीक्षित पाठ");
+    // Unfamiliar 2-part crop renders authorised raster + semantic overlays, never the 4-part SVG template.
+    await expect(learnerPage.locator("svg.diagram-svg")).toHaveCount(0);
+    await expect(learnerPage.locator(".draft-overlay-wrap img.studio-crop-img")).toBeVisible();
+
+    await learnerPage.getByRole("button", { name: /2\.\s*विद्युत बल्ब/ }).click();
+    // Connected neighbour reflects renamed part immediately.
+    await expect(learnerPage.locator(".neighbor-btn")).toContainText("बैटरी सेल v1");
+
+    // Verify speech text includes the renamed neighbour name.
+    await learnerPage.getByRole("switch", { name: /ऐप वाचन/ }).click();
+    await learnerPage.getByRole("button", { name: "चलाएँ" }).click();
+    const spoken = await learnerPage.evaluate(() => window.__learnerSpoken);
+    expect(spoken[spoken.length - 1]).toContain("बैटरी सेल v1");
+
+    // Verify explanation displays chapter, PDF page, review status, and source.
+    await learnerPage.getByRole("button", { name: "व्याख्या दिखाएँ" }).click();
+    await expect(learnerPage.locator(".explanation-meta")).toContainText("अध्याय 11: विद्युत");
+    await expect(learnerPage.locator(".explanation-meta")).toContainText("PDF पृष्ठ 1");
+    await expect(learnerPage.locator(".explanation-meta")).toContainText("11.1");
+    await expect(learnerPage.locator(".explanation-meta")).toContainText("reviewed_pack");
+
+    // Trace connection to the renamed part.
+    await learnerPage.locator(".neighbor-btn").click();
+    await expect(learnerPage.getByRole("heading", { level: 2, name: "बैटरी सेल v1" })).toBeVisible();
+
+    // 4) Publish v2 in teacher context (renamed again, artwork NOT permitted -> spatial view unavailable).
+    await page.locator("#part\\:cell_1\\:nameHi").fill("विद्युत सेल v2");
+    await page.getByRole("button", { name: /Save revision/ }).click();
+    await expect(page.getByText(/Saved revision 4/)).toBeVisible();
+    const checkboxes = await page.locator('.review-checkbox-row input[type="checkbox"]').all();
+    for (let i = 0; i < 4; i += 1) {
+      await checkboxes[i].check();
+    }
+    // Uncheck display artwork checkbox (5th checkbox).
+    await checkboxes[4].uncheck();
+    await page.getByRole("button", { name: "Publish as reviewed pack" }).click();
+    await expect(page.getByText(/Published immutable pack pack_.* v2\./)).toBeVisible();
+
+    // Check immutable v1 AND new v2 in the unauthenticated learner context.
+    await learnerPage.goto(`${learnerHref}&version=1`);
+    await expect(learnerPage.getByRole("button", { name: /1\.\s*बैटरी सेल v1/ })).toBeVisible();
+    await expect(learnerPage.locator(".draft-overlay-wrap img.studio-crop-img")).toBeVisible();
+
+    await learnerPage.goto(`${learnerHref}&version=2`);
+    await expect(learnerPage.getByRole("button", { name: /1\.\s*विद्युत सेल v2/ })).toBeVisible();
+    await expect(learnerPage.getByText("स्थानिक दृश्य उपलब्ध नहीं है")).toBeVisible();
+
+    // 5) Revert latest pointer to v1 without rewriting v2.
+    await page.getByRole("button", { name: "Revert latest to v1" }).click();
+    await expect(page.getByText(/Reverted latest pointer.*to v1/)).toBeVisible();
+
+    await learnerPage.goto(learnerHref);
+    await expect(learnerPage.getByRole("button", { name: /1\.\s*बैटरी सेल v1/ })).toBeVisible();
+    await learnerPage.goto(`${learnerHref}&version=2`);
+    await expect(learnerPage.getByRole("button", { name: /1\.\s*विद्युत सेल v2/ })).toBeVisible();
+  } finally {
+    await learnerContext.close();
+  }
+});

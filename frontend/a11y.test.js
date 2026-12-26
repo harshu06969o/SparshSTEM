@@ -96,4 +96,8 @@ test("preserves core accessibility controls and media queries", () => {
   assert.doesNotMatch(studioCode, /localStorage|sessionStorage|VITE_|dangerouslySetInnerHTML/);
   assert.match(studioCode, /autoComplete="off"/);
   assert.match(studioCode, /rel="noopener noreferrer"/);
+
+  const review = readFileSync(new URL("./Review.jsx", import.meta.url), "utf8");
+  const reviewCode = review.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  assert.doesNotMatch(reviewCode, /localStorage|sessionStorage|VITE_|dangerouslySetInnerHTML/);
 });

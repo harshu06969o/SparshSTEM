@@ -32,7 +32,33 @@ function edgeKey(a, b) {
   return a < b ? `${a}::${b}` : `${b}::${a}`;
 }
 
-export function buildCircuitModel(diagram) {
+function isSafePublishedAssetPath(path) {
+  // Only allow same-origin allowlisted published pack asset URLs (no data:, http:, or traversal).
+  return (
+    typeof path === "string" &&
+    path.startsWith("/api/packs/") &&
+    path.includes("/assets/") &&
+    !path.includes("..") &&
+    !/^[a-z][a-z0-9+.-]*:/i.test(path)
+  );
+}
+
+function findAuthorisedRasterAsset(pack) {
+  if (!pack || !Array.isArray(pack.assets)) {
+    return null;
+  }
+  return (
+    pack.assets.find(
+      (asset) =>
+        asset &&
+        asset.kind === "image" &&
+        asset.mediaType === "image/png" &&
+        isSafePublishedAssetPath(asset.path)
+    ) ?? null
+  );
+}
+
+export function buildCircuitModel(diagram, pack = null) {
   const issues = [];
   const partsById = new Map();
   const invalidBoxIds = new Set();
@@ -103,11 +129,26 @@ export function buildCircuitModel(diagram) {
     ? edgeMap.get(edgeKey(route[route.length - 1], route[0]))
     : null;
 
-  // Render the textbook NCERT schematic only for the verified 4-part series circuit with valid boxes.
-  const schematic =
-    topology === "verified_series_loop" && invalidBoxIds.size === 0
-      ? buildSampleSchematic(partsById, validLinks)
-      : null;
+  const requestedLayout = diagram?.layoutMode ?? null;
+  const rasterAsset =
+    requestedLayout === "authorised_raster" ? findAuthorisedRasterAsset(pack) : null;
+  const hasAnyValidBox = [...partsById.keys()].some((id) => !invalidBoxIds.has(id));
+
+  // Choose visual mode honestly: never invent wire routes or force unfamiliar layouts into sample template.
+  let viewMode = "accessible_list_only";
+  let schematic = null;
+  if (requestedLayout === "authorised_raster" && rasterAsset && hasAnyValidBox) {
+    viewMode = "authorised_raster";
+  } else if (
+    (requestedLayout === null || requestedLayout === "simple_series_loop") &&
+    topology === "verified_series_loop" &&
+    invalidBoxIds.size === 0
+  ) {
+    schematic = buildSampleSchematic(partsById, validLinks);
+    if (schematic !== null) {
+      viewMode = "simple_series_loop";
+    }
+  }
 
   return {
     partsById,
@@ -121,7 +162,9 @@ export function buildCircuitModel(diagram) {
     topology,
     issues,
     schematic,
-    isSampleSchematic: schematic !== null,
+    rasterAsset: viewMode === "authorised_raster" ? rasterAsset : null,
+    viewMode,
+    isSampleSchematic: viewMode === "simple_series_loop",
   };
 }
 

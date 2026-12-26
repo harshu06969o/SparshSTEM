@@ -1,12 +1,17 @@
 // Local teacher authoring workspace for approved PDF uploads, cropping, and strict AI drafts.
 import { useRef, useState } from "react";
 import {
+  createReviewFromDraft,
   cropStudioPage,
   deleteStudioPdf,
   fetchStudioPage,
+  fetchStudioReview,
   generateStudioDraft,
+  listStudioReviews,
+  seedFaultDemoReview,
   uploadStudioPdf,
 } from "./api.js";
+import Review from "./Review.jsx";
 
 const NCERT_CHAPTER_URL = "https://www.ncert.nic.in/textbook/pdf/jhsc111.pdf";
 const DEFAULT_CROP = { x: 0.1, y: 0.1, width: 0.5, height: 0.3 };
@@ -88,6 +93,8 @@ export default function Studio({ onBackToLesson }) {
   const [draftRecord, setDraftRecord] = useState(null);
   const [draftError, setDraftError] = useState("");
   const [selectedDraftPartId, setSelectedDraftPartId] = useState(null);
+  const [reviewList, setReviewList] = useState([]);
+  const [activeReview, setActiveReview] = useState(null);
 
   const previewImgRef = useRef(null);
   const dragStartRef = useRef(null);
@@ -277,6 +284,94 @@ export default function Studio({ onBackToLesson }) {
   function handleNumericCrop(field, rawValue) {
     const num = Number(rawValue);
     setCrop((prev) => ({ ...prev, [field]: Number.isFinite(num) ? num : 0 }));
+  }
+
+  async function handleRefreshReviews() {
+    if (!hasToken) {
+      setErrorMessage("Enter your local presenter Bearer token first.");
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const items = await listStudioReviews(token.trim());
+      setReviewList(items);
+      setStatusMessage(`Loaded ${items.length} saved review draft(s) from SQLite.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not load review list.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleOpenFaultDemo() {
+    if (!hasToken) {
+      setErrorMessage("Enter your local presenter Bearer token first.");
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const seeded = await seedFaultDemoReview(token.trim());
+      setActiveReview(seeded);
+      setStatusMessage("Opened synthetic fault-demo fixture (simulated_test_data).");
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not seed fault demo.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleOpenSavedReview(draftId) {
+    if (!hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const detail = await fetchStudioReview(draftId, token.trim());
+      setActiveReview(detail);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not load review.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSendDraftToReview() {
+    if (!draftRecord || !hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const saved = await createReviewFromDraft(
+        {
+          draftId: `draft_${draftRecord.draftId}`,
+          provenance: draftRecord.provenance,
+          source: {
+            sourceDocId: draftRecord.sourceDocId,
+            sourcePage: draftRecord.sourcePage,
+            printedPage,
+            figureRef,
+            edition: draftRecord.edition,
+            modelTag: draftRecord.modelTag,
+            cropHashSha256: draftRecord.cropHashSha256,
+            allowedEvidenceRefs: draftRecord.evidenceRefsAllowed,
+            cropImageBase64: draftRecord.cropImageBase64,
+          },
+          content: draftRecord.draft,
+          actorRole: "content_author",
+          summary: "Sent unreviewed AI draft to SQLite review queue.",
+        },
+        token.trim()
+      );
+      setActiveReview(saved);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not save draft for review.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   const draftParts = draftRecord?.draft?.parts ?? [];
@@ -792,9 +887,97 @@ export default function Studio({ onBackToLesson }) {
                   Graph checks flagged: {draftRecord.graphErrors.join(" | ")}
                 </p>
               )}
+
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || !hasToken}
+                onClick={handleSendDraftToReview}
+              >
+                Open draft in Human Review
+              </button>
             </div>
           )}
         </section>
+      )}
+
+      <section className="card studio-section">
+        <div className="studio-top-row">
+          <h2 className="section-heading">6. Human Review Queue (SQLite)</h2>
+          <div className="studio-inline-row">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy || !hasToken}
+              onClick={handleRefreshReviews}
+            >
+              Load saved reviews
+            </button>
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={busy || !hasToken}
+              onClick={handleOpenFaultDemo}
+            >
+              Open fault demo (wrong link)
+            </button>
+          </div>
+        </div>
+        <p className="hint">
+          Fault demo is clearly labelled <code>simulated_test_data</code> and kept separate from
+          <code>sample.json</code> and live drafts.
+        </p>
+        {reviewList.length > 0 && (
+          <ul className="draft-list">
+            {reviewList.map((item) => (
+              <li key={item.draftId} className="draft-detail-card studio-inline-row">
+                <div>
+                  <p>
+                    <code>{item.draftId}</code> · Rev {item.revision} ·{" "}
+                    <strong>{item.status}</strong> ({item.provenance})
+                  </p>
+                  <p className="hint">
+                    Parts: {item.partCount} · Unresolved: {item.unresolvedCount}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  onClick={() => handleOpenSavedReview(item.draftId)}
+                >
+                  Open review
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {activeReview && (
+        <Review
+          initialReview={activeReview}
+          token={token}
+          onBack={() => setActiveReview(null)}
+          onReviewUpdated={(updated) => {
+            setActiveReview(updated);
+            setReviewList((prev) =>
+              prev.some((r) => r.draftId === updated.draftId)
+                ? prev.map((r) =>
+                    r.draftId === updated.draftId
+                      ? {
+                          ...r,
+                          revision: updated.revision,
+                          status: updated.status,
+                          provenance: updated.provenance,
+                          partCount: updated.content.parts.length,
+                          unresolvedCount: updated.content.unresolvedItems.length,
+                        }
+                      : r
+                  )
+                : prev
+            );
+          }}
+        />
       )}
     </main>
   );

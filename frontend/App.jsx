@@ -1,6 +1,11 @@
 // Accessible Hindi-first learner shell coordinating API loading and Circuit navigation.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchPackById, fetchPackList } from "./api.js";
+import {
+  fetchPackById,
+  fetchPackByIdAndVersion,
+  fetchPackList,
+  fetchPackVersions,
+} from "./api.js";
 import { createAudioController, findReviewedAudioAsset } from "./audio.js";
 import Circuit from "./Circuit.jsx";
 import { buildCircuitModel, getStepTransition } from "./circuitLogic.js";
@@ -84,6 +89,25 @@ const UI_COPY = {
     unknownLayoutBody: "अनिश्चित या अपुष्ट संबंध छोड़ दिए गए हैं। इस आरेख को श्रेणी परिपथ नहीं माना गया है।",
     omittedLinksNote: (count) => `छोड़े गए अपुष्ट संबंध: ${count}`,
     visualCaption: "परिपथ आरेख (सहायक दृश्य — स्क्रीन रीडर के लिए ऊपर की सूची उपयोग करें)",
+    rasterCaption: "अधिकृत समीक्षित आरेख (सिर्फ समीक्षित भाग क्षेत्र; कोई अनुमानित तार नहीं)",
+    rasterNoInventedWires: "इस आरेख पर केवल समीक्षित भाग क्षेत्र दिखाए गए हैं। सत्यापित तार जुड़ाव ऊपर की सूची में देखें।",
+    spatialUnavailableTitle: "स्थानिक दृश्य उपलब्ध नहीं है",
+    spatialUnavailableBody: "इस आरेख के लिए अधिकृत दृश्य या सरल श्रेणी खाका उपलब्ध नहीं है। नीचे दी गई सत्यापित जुड़ाव सूची देखें।",
+    packSelectorLabel: "पाठ पैक चुनें",
+    packVersionLabel: "संस्करण चुनें",
+    packLatestLabel: "नवीनतम",
+    packOriginalDemoTag: "मूल डेमो (अलग)",
+    packReviewedTag: "समीक्षित पाठ",
+    explanationMetaAria: "व्याख्या स्रोत और समीक्षा विवरण",
+    metaChapter: "अध्याय",
+    metaPdfPage: "PDF पृष्ठ",
+    metaReviewStatus: "समीक्षा स्थिति",
+    pdfPageLabel: "PDF पृष्ठ",
+    printedPageLabel: "मुद्रित पृष्ठ",
+    figureLabel: "चित्र",
+    noPdfPageDemo: "कोई PDF पृष्ठ नहीं (मूल डेमो)",
+    reviewStatusHuman: "मानव द्वारा समीक्षित पाठ (reviewed_pack)",
+    reviewStatusDemo: "मूल डेमो (मानव-समीक्षित पैक नहीं)",
     versionLabel: "संस्करण",
     schemaLabel: "स्कीमा",
     announceLang: "इंटरफ़ेस भाषा हिन्दी चुनी गई।",
@@ -168,6 +192,25 @@ const UI_COPY = {
     unknownLayoutBody: "Uncertain or unverified relationships are omitted. This layout is not labeled as a series circuit.",
     omittedLinksNote: (count) => `Omitted unverified links: ${count}`,
     visualCaption: "Circuit schematic (visual aid — use the semantic list above for screen readers)",
+    rasterCaption: "Authorised reviewed diagram (reviewed part regions only; no invented wire routes)",
+    rasterNoInventedWires: "Only reviewed part regions are overlaid on this image. Use the verified connection list above to trace wires.",
+    spatialUnavailableTitle: "Spatial view is unavailable",
+    spatialUnavailableBody: "No authorised visual or simple series template is available for this diagram. Use the verified connection list below.",
+    packSelectorLabel: "Choose lesson pack",
+    packVersionLabel: "Choose version",
+    packLatestLabel: "latest",
+    packOriginalDemoTag: "Original demo (separate)",
+    packReviewedTag: "Reviewed pack",
+    explanationMetaAria: "Explanation source and review details",
+    metaChapter: "Chapter",
+    metaPdfPage: "PDF page",
+    metaReviewStatus: "Review status",
+    pdfPageLabel: "PDF page",
+    printedPageLabel: "Printed page",
+    figureLabel: "Figure",
+    noPdfPageDemo: "No PDF page (original demo)",
+    reviewStatusHuman: "Human reviewed pack (reviewed_pack)",
+    reviewStatusDemo: "Original demo (not a reviewed pack)",
     versionLabel: "Version",
     schemaLabel: "Schema",
     announceLang: "Interface language set to English.",
@@ -211,15 +254,55 @@ function getPartDisplayName(part, uiLang) {
   return uiLang === "hi" ? part.nameHi : part.nameEn;
 }
 
+function readInitialSelectionFromUrl() {
+  if (typeof window === "undefined") {
+    return { packId: null, version: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawPack = params.get("pack");
+  const rawVer = params.get("version");
+  const parsedVer = rawVer ? Number(rawVer) : NaN;
+  return {
+    packId: rawPack && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(rawPack) ? rawPack : null,
+    version: Number.isInteger(parsedVer) && parsedVer >= 1 ? parsedVer : null,
+  };
+}
+
+function updateLearnerUrl(packId, version) {
+  if (typeof window === "undefined" || !packId) {
+    return;
+  }
+  // Keep URL strictly free of Studio tokens — public pack and optional version IDs only.
+  const params = new URLSearchParams();
+  params.set("pack", packId);
+  if (Number.isInteger(version) && version >= 1) {
+    params.set("version", String(version));
+  }
+  const nextUrl = `${window.location.pathname}?${params.toString()}`;
+  window.history.replaceState(null, "", nextUrl);
+}
+
 function buildPartSpeechText(part, neighbors) {
-  const wiresText = neighbors.map(({ link }) => link.labelHi).join(" ");
+  // Include connected neighbour names so renaming a part updates speech text on both sides.
+  const wiresText = neighbors
+    .map(({ part: neighbor, link }) =>
+      link.labelHi.includes(neighbor.nameHi)
+        ? link.labelHi
+        : `${neighbor.nameHi}: ${link.labelHi}`
+    )
+    .join(" ");
   return `${part.nameHi}। ${part.explanationHi}${wiresText ? ` ${wiresText}` : ""}`;
 }
 
 export default function App() {
+  const initialSelection = useMemo(() => readInitialSelectionFromUrl(), []);
   const [uiLang, setUiLang] = useState("hi");
   const [status, setStatus] = useState("loading");
   const [errorMessage, setErrorMessage] = useState("");
+  const [packList, setPackList] = useState([]);
+  const [selectedPackId, setSelectedPackId] = useState(initialSelection.packId);
+  const [selectedVersion, setSelectedVersion] = useState(initialSelection.version);
+  const [versionList, setVersionList] = useState([]);
   const [pack, setPack] = useState(null);
   const [started, setStarted] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
@@ -255,9 +338,9 @@ export default function App() {
     };
   }, []);
 
-  // Build validated, order-independent circuit structure once per loaded diagram.
+  // Build validated, order-independent circuit structure once per loaded diagram/pack.
   const circuitModel = useMemo(
-    () => (pack?.diagram ? buildCircuitModel(pack.diagram) : null),
+    () => (pack?.diagram ? buildCircuitModel(pack.diagram, pack) : null),
     [pack]
   );
 
@@ -277,10 +360,11 @@ export default function App() {
   useEffect(() => {
     const controller = new AbortController();
 
-    async function loadFirstPack() {
+    async function loadSelectedPack() {
       setStatus("loading");
       setErrorMessage("");
       setPack(null);
+      setVersionList([]);
       setStarted(false);
       setStepIndex(0);
       setLoopCompleted(false);
@@ -290,14 +374,31 @@ export default function App() {
       try {
         const summaries = await fetchPackList(controller.signal);
         if (!Array.isArray(summaries) || summaries.length === 0) {
+          setPackList([]);
           setStatus("empty");
           return;
         }
 
-        const fullPack = await fetchPackById(summaries[0].id, controller.signal);
+        setPackList(summaries);
+        const targetId =
+          selectedPackId && summaries.some((item) => item.id === selectedPackId)
+            ? selectedPackId
+            : selectedPackId ?? summaries[0].id;
+
+        const fullPack = selectedVersion
+          ? await fetchPackByIdAndVersion(targetId, selectedVersion, controller.signal)
+          : await fetchPackById(targetId, controller.signal);
+
         if (!fullPack?.diagram?.parts?.length || !fullPack?.diagram?.traversal?.length) {
           setStatus("empty");
           return;
+        }
+
+        try {
+          const versions = await fetchPackVersions(fullPack.id, controller.signal);
+          setVersionList(Array.isArray(versions) ? versions : []);
+        } catch {
+          setVersionList([]);
         }
 
         setPack(fullPack);
@@ -316,9 +417,9 @@ export default function App() {
       }
     }
 
-    loadFirstPack();
+    loadSelectedPack();
     return () => controller.abort();
-  }, [reloadCount]);
+  }, [reloadCount, selectedPackId, selectedVersion]);
 
   // Apply deferred focus only after React commits the updated view or disabled boundary.
   useEffect(() => {
@@ -556,6 +657,27 @@ export default function App() {
     if (typeof window !== "undefined") {
       window.location.hash = "";
     }
+    setReloadCount((count) => count + 1);
+  }
+
+  function handleSelectPack(nextPackId) {
+    if (!nextPackId || nextPackId === pack?.id) {
+      return;
+    }
+    audioRef.current?.stop("pack_change");
+    setSelectedPackId(nextPackId);
+    setSelectedVersion(null);
+    updateLearnerUrl(nextPackId, null);
+  }
+
+  function handleSelectVersion(rawValue) {
+    if (!pack) {
+      return;
+    }
+    audioRef.current?.stop("version_change");
+    const nextVersion = rawValue === "latest" ? null : Number(rawValue);
+    setSelectedVersion(Number.isInteger(nextVersion) && nextVersion >= 1 ? nextVersion : null);
+    updateLearnerUrl(pack.id, Number.isInteger(nextVersion) && nextVersion >= 1 ? nextVersion : null);
   }
 
   const route = circuitModel?.route ?? [];
@@ -653,9 +775,56 @@ export default function App() {
 
         {status === "ready" && pack && circuitModel && (
           <>
+            {(packList.length > 1 || versionList.length > 1) && (
+              <section className="card pack-switcher-card" aria-label={copy.packSelectorLabel}>
+                {packList.length > 1 && (
+                  <div className="pack-switcher-field">
+                    <label htmlFor="lesson-pack-select" className="studio-label">
+                      {copy.packSelectorLabel}
+                    </label>
+                    <select
+                      id="lesson-pack-select"
+                      className="audio-speed-select studio-num-full"
+                      value={pack.id}
+                      onChange={(event) => handleSelectPack(event.target.value)}
+                    >
+                      {packList.map((summary) => (
+                        <option key={summary.id} value={summary.id}>
+                          [{summary.isOriginalDemo ? copy.packOriginalDemoTag : copy.packReviewedTag}]{" "}
+                          {uiLang === "hi" ? summary.titleHi : summary.titleEn} (v{summary.version})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {versionList.length > 1 && (
+                  <div className="pack-switcher-field">
+                    <label htmlFor="lesson-version-select" className="studio-label">
+                      {copy.packVersionLabel}
+                    </label>
+                    <select
+                      id="lesson-version-select"
+                      className="audio-speed-select studio-num-full"
+                      value={selectedVersion ? String(selectedVersion) : "latest"}
+                      onChange={(event) => handleSelectVersion(event.target.value)}
+                    >
+                      <option value="latest">
+                        {copy.packLatestLabel}
+                      </option>
+                      {versionList.map((ver) => (
+                        <option key={ver.version} value={String(ver.version)}>
+                          v{ver.version} ({ver.versionTag}){ver.isLatest ? ` — ${copy.packLatestLabel}` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </section>
+            )}
+
             <section className="chapter-bar" aria-label={copy.chapterMetaLabel}>
               <div className="chapter-top-row">
-                <p className="chapter-line">{copy.chapterLine}</p>
+                <p className="chapter-line">{pack.chapter ?? copy.chapterLine}</p>
                 <p className="provenance-badge">
                   <span className="sr-only">{copy.provenancePrefix}: </span>
                   {provenanceText}
@@ -718,6 +887,7 @@ export default function App() {
             <Circuit
               model={circuitModel}
               diagram={pack.diagram}
+              pack={pack}
               started={started}
               stepIndex={stepIndex}
               loopCompleted={loopCompleted}

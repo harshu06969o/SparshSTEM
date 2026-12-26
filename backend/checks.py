@@ -1,4 +1,4 @@
-"""Reusable integrity checks for language-independent diagram IDs, boxes, links, and traversals."""
+"""Reusable integrity checks for language-independent diagram IDs, boxes, links, and reviews."""
 
 from __future__ import annotations
 
@@ -12,6 +12,20 @@ STABLE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 # Small tolerance avoids rejecting valid unit coordinates due to IEEE-754 rounding (e.g. 0.1 + 0.2).
 BOX_FLOAT_TOLERANCE = 1e-9
+
+# Classroom plausibility checks for Class 10 Vidyut text (flag extreme typos without blocking valid physics).
+UNIT_VALUE_RE = re.compile(
+    r"(-?\d+(?:\.\d+)?)\s*(V|volt|volts|वोल्ट|A|amp|amps|एम्पियर|Ω|ohm|ohms|ओम|W|watt|watts|वाट)\b",
+    re.IGNORECASE,
+)
+
+KIND_CONFLICT_TERMS: dict[str, tuple[str, ...]] = {
+    "ammeter": ("voltmeter", "वोल्टमीटर", "bulb", "बल्ब", "cell", "सेल"),
+    "voltmeter": ("ammeter", "एमीटर", "bulb", "बल्ब", "cell", "सेल"),
+    "cell": ("ammeter", "एमीटर", "voltmeter", "वोल्टमीटर", "bulb", "बल्ब"),
+    "bulb": ("ammeter", "एमीटर", "voltmeter", "वोल्टमीटर", "cell", "सेल"),
+    "switch": ("ammeter", "एमीटर", "voltmeter", "वोल्टमीटर", "bulb", "बल्ब"),
+}
 
 
 def is_stable_id(value: Any) -> bool:
@@ -48,6 +62,7 @@ def check_graph_and_traversal(
     part_ids_list: Sequence[str],
     links: Sequence[tuple[str, str, str]],
     traversal: Sequence[str],
+    require_connected_traversal: bool = True,
 ) -> list[str]:
     """Return all integrity errors for parts, undirected links (id, from, to), and traversal."""
     errors: list[str] = []
@@ -94,12 +109,13 @@ def check_graph_and_traversal(
             f"Traversal must visit every part; missing: {missing_in_traversal}."
         )
 
-    # Every consecutive step must follow an existing verified undirected wire link.
-    for current_id, next_id in zip(traversal, traversal[1:]):
-        if frozenset((current_id, next_id)) not in undirected_edges:
-            errors.append(
-                f"Traversal step '{current_id}' -> '{next_id}' has no matching link."
-            )
+    # Every consecutive step must follow a verified edge when strict chain traversal is required.
+    if require_connected_traversal:
+        for current_id, next_id in zip(traversal, traversal[1:]):
+            if frozenset((current_id, next_id)) not in undirected_edges:
+                errors.append(
+                    f"Traversal step '{current_id}' -> '{next_id}' has no matching link."
+                )
 
     return errors
 
@@ -148,6 +164,332 @@ def check_diagram_dict(diagram: Mapping[str, Any]) -> list[str]:
     traversal = raw_traversal if isinstance(raw_traversal, list) else []
     errors.extend(check_graph_and_traversal(part_ids, link_tuples, traversal))
     return errors
+
+
+def _issue(code: str, severity: str, field: str, target_id: str, message: str) -> dict[str, str]:
+    return {
+        "code": code,
+        "severity": severity,
+        "field": field,
+        "targetId": target_id,
+        "message": message,
+    }
+
+
+def _check_plausible_units(text: str, field: str, target_id: str, issues: list[dict[str, str]]) -> None:
+    for raw_num, raw_unit in UNIT_VALUE_RE.findall(text):
+        val = float(raw_num)
+        unit = raw_unit.lower()
+        if unit in ("ω", "ohm", "ohms", "ओम") and val < 0:
+            issues.append(
+                _issue(
+                    "implausible_unit",
+                    "error",
+                    field,
+                    target_id,
+                    f"Resistance value '{raw_num} {raw_unit}' cannot be negative.",
+                )
+            )
+        elif unit in ("v", "volt", "volts", "वोल्ट") and abs(val) > 1000:
+            issues.append(
+                _issue(
+                    "implausible_unit",
+                    "warning",
+                    field,
+                    target_id,
+                    f"Voltage '{raw_num} {raw_unit}' looks unusually high for a Class 10 lab cell.",
+                )
+            )
+        elif unit in ("a", "amp", "amps", "एम्पियर") and abs(val) > 100:
+            issues.append(
+                _issue(
+                    "implausible_unit",
+                    "warning",
+                    field,
+                    target_id,
+                    f"Current '{raw_num} {raw_unit}' looks unusually high for a Class 10 circuit.",
+                )
+            )
+        elif unit in ("w", "watt", "watts", "वाट") and val < 0:
+            issues.append(
+                _issue(
+                    "implausible_unit",
+                    "error",
+                    field,
+                    target_id,
+                    f"Power value '{raw_num} {raw_unit}' cannot be negative.",
+                )
+            )
+
+
+def evaluate_simple_loop_eligibility(
+    parts: Sequence[Mapping[str, Any]],
+    connections: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Verify strict single-loop eligibility (1 cell, closed key, bulb, series ammeter)."""
+    reasons: list[str] = []
+    part_map = {str(p.get("id", "")): p for p in parts if is_stable_id(p.get("id"))}
+    if len(parts) != 4 or len(part_map) != 4:
+        reasons.append("Full experiment requires exactly 4 unique parts (cell, closed key, bulb, ammeter).")
+
+    counts: dict[str, int] = {}
+    for part in part_map.values():
+        kind = str(part.get("kind", "other"))
+        counts[kind] = counts.get(kind, 0) + 1
+    required = {"cell": 1, "switch": 1, "bulb": 1, "ammeter": 1}
+    if counts != required:
+        reasons.append("Expected 1 cell, 1 switch (closed key), 1 bulb, and 1 series ammeter.")
+
+    adjacency: dict[str, set[str]] = {pid: set() for pid in part_map}
+    edges: set[frozenset[str]] = set()
+    for conn in connections:
+        src = str(conn.get("fromId", ""))
+        dst = str(conn.get("toId", ""))
+        if src not in part_map or dst not in part_map or src == dst:
+            continue
+        edge = frozenset((src, dst))
+        if edge in edges:
+            continue
+        edges.add(edge)
+        adjacency[src].add(dst)
+        adjacency[dst].add(src)
+
+    if len(part_map) >= 3:
+        bad_degree = sorted(pid for pid, nbrs in adjacency.items() if len(nbrs) != 2)
+        if bad_degree:
+            reasons.append(
+                f"Every part must have exactly 2 wire connections (degree 2); check: {', '.join(bad_degree)}."
+            )
+        start = next(iter(part_map))
+        seen = {start}
+        stack = [start]
+        while stack:
+            curr = stack.pop()
+            for nbr in adjacency.get(curr, set()):
+                if nbr not in seen:
+                    seen.add(nbr)
+                    stack.append(nbr)
+        if len(seen) != len(part_map):
+            reasons.append("Circuit parts are not connected in one single closed loop.")
+
+    switch_parts = [p for p in part_map.values() if p.get("kind") == "switch"]
+    for sw in switch_parts:
+        label_text = f"{sw.get('nameHi', '')} {sw.get('nameEn', '')}".lower()
+        if "खुली" in label_text or "open" in label_text:
+            reasons.append("Switch label indicates an open key; full closed-loop demo requires a closed key.")
+
+    cell_parts = [p for p in part_map.values() if p.get("kind") == "cell"]
+    bulb_parts = [p for p in part_map.values() if p.get("kind") == "bulb"]
+    if len(cell_parts) == 1 and len(bulb_parts) == 1:
+        cell_id = str(cell_parts[0]["id"])
+        bulb_id = str(bulb_parts[0]["id"])
+        if bulb_id in adjacency.get(cell_id, set()):
+            reasons.append("Cell links directly to bulb; expected cell → key → bulb → ammeter → cell series loop.")
+
+    eligible = len(reasons) == 0
+    return {
+        "simulationEligible": eligible,
+        "viewMode": "simple_series_loop" if eligible else "accessible_list_only",
+        "reasons": reasons,
+        "ruleNote": "A line crossing does not prove a junction, and a rule pass cannot establish visual truth.",
+    }
+
+
+def check_review_content(
+    content: Mapping[str, Any],
+    allowed_evidence_refs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Run all human-review checks and return field-linked plain-language issues + loop status."""
+    issues: list[dict[str, str]] = []
+    overview = str(content.get("overviewHi", "")).strip()
+    if not overview:
+        issues.append(_issue("missing_overview", "error", "overviewHi", "overviewHi", "Hindi overview cannot be empty."))
+    else:
+        _check_plausible_units(overview, "overviewHi", "overviewHi", issues)
+
+    parts = content.get("parts") or []
+    connections = content.get("connections") or []
+    unresolved = content.get("unresolvedItems") or []
+    allowed_refs = set(allowed_evidence_refs) if allowed_evidence_refs is not None else None
+
+    if not parts:
+        issues.append(_issue("missing_parts", "error", "parts-section", "parts", "Add at least one circuit part before publishing."))
+
+    seen_part_ids: set[str] = set()
+    valid_part_ids: set[str] = set()
+    for index, part in enumerate(parts):
+        pid = str(part.get("id", "")).strip()
+        anchor = pid or f"idx_{index}"
+        if not is_stable_id(pid):
+            issues.append(
+                _issue(
+                    "invalid_part_id",
+                    "error",
+                    f"part:{anchor}:id",
+                    anchor,
+                    f"Part #{index + 1} ID '{pid}' must use ASCII letters, digits, '-' or '_'.",
+                )
+            )
+        elif pid in seen_part_ids:
+            issues.append(
+                _issue(
+                    "duplicate_part_id",
+                    "error",
+                    f"part:{anchor}:id",
+                    anchor,
+                    f"Part ID '{pid}' is used more than once. Each part needs a unique ID.",
+                )
+            )
+        else:
+            seen_part_ids.add(pid)
+            valid_part_ids.add(pid)
+
+        name_hi = str(part.get("nameHi", "")).strip()
+        name_en = str(part.get("nameEn", "")).strip()
+        purpose_hi = str(part.get("inferredPurposeHi", "")).strip()
+        kind = str(part.get("kind", "other")).strip()
+
+        if not name_hi:
+            issues.append(_issue("missing_name_hi", "error", f"part:{anchor}:nameHi", anchor, f"Part '{anchor}' is missing a Hindi name."))
+        if not name_en:
+            issues.append(_issue("missing_name_en", "error", f"part:{anchor}:nameEn", anchor, f"Part '{anchor}' is missing an English name."))
+        if not purpose_hi:
+            issues.append(_issue("missing_explanation", "error", f"part:{anchor}:inferredPurposeHi", anchor, f"Part '{anchor}' is missing a Hindi explanation."))
+
+        combined_label = f"{name_hi} {name_en}".lower()
+        for conflict in KIND_CONFLICT_TERMS.get(kind, ()):
+            if conflict in combined_label:
+                issues.append(
+                    _issue(
+                        "label_kind_mismatch",
+                        "error",
+                        f"part:{anchor}:nameHi",
+                        anchor,
+                        f"Part '{anchor}' has kind '{kind}', but its label mentions '{conflict}'.",
+                    )
+                )
+                break
+
+        _check_plausible_units(f"{name_hi} {name_en} {purpose_hi}", f"part:{anchor}:inferredPurposeHi", anchor, issues)
+
+        box = part.get("box")
+        try:
+            validate_normalized_box(box if isinstance(box, (list, tuple)) else [])
+        except ValueError as exc:
+            issues.append(_issue("invalid_box", "error", f"part:{anchor}:box", anchor, f"Part '{anchor}' box error: {exc}"))
+
+        refs = part.get("evidenceRefs") or []
+        if allowed_refs is not None:
+            bad_refs = [ref for ref in refs if ref not in allowed_refs]
+            if bad_refs:
+                issues.append(
+                    _issue(
+                        "bad_evidence_ref",
+                        "error",
+                        f"part:{anchor}:evidenceRefs",
+                        anchor,
+                        f"Part '{anchor}' cites unknown source reference(s): {', '.join(bad_refs)}.",
+                    )
+                )
+        if not refs:
+            issues.append(
+                _issue(
+                    "missing_evidence_ref",
+                    "warning",
+                    f"part:{anchor}:evidenceRefs",
+                    anchor,
+                    f"Part '{anchor}' has no source reference attached.",
+                )
+            )
+
+    seen_conn_ids: set[str] = set()
+    undirected_edges: set[frozenset[str]] = set()
+    for index, conn in enumerate(connections):
+        cid = str(conn.get("id", "")).strip()
+        anchor = cid or f"conn_idx_{index}"
+        if not is_stable_id(cid):
+            issues.append(
+                _issue("invalid_conn_id", "error", f"conn:{anchor}:id", anchor, f"Connection #{index + 1} ID '{cid}' must be ASCII.")
+            )
+        elif cid in seen_conn_ids:
+            issues.append(
+                _issue("duplicate_conn_id", "error", f"conn:{anchor}:id", anchor, f"Connection ID '{cid}' is duplicated.")
+            )
+        else:
+            seen_conn_ids.add(cid)
+
+        from_id = str(conn.get("fromId", "")).strip()
+        to_id = str(conn.get("toId", "")).strip()
+        if from_id not in valid_part_ids:
+            issues.append(
+                _issue("missing_endpoint", "error", f"conn:{anchor}:fromId", anchor, f"Connection '{anchor}' starts at unknown part '{from_id}'.")
+            )
+        if to_id not in valid_part_ids:
+            issues.append(
+                _issue("missing_endpoint", "error", f"conn:{anchor}:toId", anchor, f"Connection '{anchor}' ends at unknown part '{to_id}'.")
+            )
+        if from_id and from_id == to_id:
+            issues.append(
+                _issue("self_link", "error", f"conn:{anchor}:toId", anchor, f"Connection '{anchor}' cannot link '{from_id}' to itself.")
+            )
+        elif from_id in valid_part_ids and to_id in valid_part_ids:
+            edge = frozenset((from_id, to_id))
+            if edge in undirected_edges:
+                issues.append(
+                    _issue(
+                        "duplicate_link",
+                        "error",
+                        f"conn:{anchor}:toId",
+                        anchor,
+                        f"Duplicate connection between '{from_id}' and '{to_id}'.",
+                    )
+                )
+            else:
+                undirected_edges.add(edge)
+
+        desc = str(conn.get("descriptionHi", "")).strip()
+        if not desc:
+            issues.append(
+                _issue("missing_conn_desc", "warning", f"conn:{anchor}:descriptionHi", anchor, f"Connection '{anchor}' has no Hindi description.")
+            )
+        else:
+            _check_plausible_units(desc, f"conn:{anchor}:descriptionHi", anchor, issues)
+
+        refs = conn.get("evidenceRefs") or []
+        if allowed_refs is not None:
+            bad_refs = [ref for ref in refs if ref not in allowed_refs]
+            if bad_refs:
+                issues.append(
+                    _issue(
+                        "bad_evidence_ref",
+                        "error",
+                        f"conn:{anchor}:evidenceRefs",
+                        anchor,
+                        f"Connection '{anchor}' cites unknown source reference(s): {', '.join(bad_refs)}.",
+                    )
+                )
+
+    for idx, item in enumerate(unresolved):
+        if str(item).strip():
+            issues.append(
+                _issue(
+                    "unresolved_item",
+                    "error",
+                    "unresolvedItems",
+                    f"unresolved_{idx}",
+                    f"Unresolved item must be resolved before publish: {item}",
+                )
+            )
+
+    simple_loop = evaluate_simple_loop_eligibility(parts, connections)
+    blocking_count = sum(1 for item in issues if item["severity"] == "error")
+    return {
+        "issues": issues,
+        "blockingCount": blocking_count,
+        "warningCount": sum(1 for item in issues if item["severity"] == "warning"),
+        "canPublish": blocking_count == 0,
+        "simpleLoop": simple_loop,
+    }
 
 
 def _collect_unique_stable_ids(

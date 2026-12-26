@@ -4,6 +4,7 @@ import {
   SCHEMATIC_VIEW_H,
   SCHEMATIC_VIEW_W,
   getNeighbors,
+  isValidNormalizedBox,
 } from "./circuitLogic.js";
 
 function getPartName(part, uiLang) {
@@ -223,9 +224,73 @@ function SchematicDiagram({ schematic, selectedPartId, visitedIds, uiLang, copy,
   );
 }
 
+function AuthorisedRasterDiagram({
+  rasterAsset,
+  model,
+  selectedPartId,
+  visitedIds,
+  uiLang,
+  copy,
+  onSelectPartId,
+}) {
+  return (
+    <figure className="diagram-card">
+      <figcaption className="diagram-caption">{copy.rasterCaption}</figcaption>
+      <div className="draft-overlay-wrap">
+        <img
+          className="studio-crop-img"
+          src={rasterAsset.path}
+          alt={rasterAsset.altHi}
+        />
+        {model.route.map((partId) => {
+          const part = model.partsById.get(partId);
+          if (!part || !isValidNormalizedBox(part.box)) {
+            return null;
+          }
+          const [x, y, w, h] = part.box;
+          const isSelected = partId === selectedPartId;
+          const isVisited = visitedIds.has(partId);
+          const displayName = getPartName(part, uiLang);
+          const statusGlyph = isSelected ? "◆" : isVisited ? "✓" : "";
+
+          return (
+            <button
+              key={partId}
+              type="button"
+              className={
+                isSelected
+                  ? "draft-box-btn draft-box-btn-active"
+                  : isVisited
+                  ? "draft-box-btn draft-box-btn-visited"
+                  : "draft-box-btn"
+              }
+              style={{
+                left: `${x * 100}%`,
+                top: `${y * 100}%`,
+                width: `${w * 100}%`,
+                height: `${h * 100}%`,
+              }}
+              aria-pressed={isSelected}
+              aria-label={`${displayName}${isSelected ? ` — ${copy.partSelectedBadge}` : ""}`}
+              onClick={() => onSelectPartId(partId)}
+            >
+              <span className="draft-box-tag">
+                {statusGlyph ? `${statusGlyph} ` : ""}
+                {displayName}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <p className="hint raster-note">{copy.rasterNoInventedWires}</p>
+    </figure>
+  );
+}
+
 export default function Circuit({
   model,
   diagram,
+  pack = null,
   started,
   stepIndex,
   loopCompleted,
@@ -247,7 +312,7 @@ export default function Circuit({
   onAudioReplay,
   onAudioRateChange,
 }) {
-  const { route, partsById, topology, omittedLinkCount, schematic } = model;
+  const { route, partsById, topology, omittedLinkCount, schematic, rasterAsset, viewMode } = model;
   const selectedPartId = started ? route[stepIndex] : null;
   const selectedPart = selectedPartId ? partsById.get(selectedPartId) : null;
   const neighbors = selectedPartId ? getNeighbors(model, selectedPartId) : [];
@@ -273,12 +338,25 @@ export default function Circuit({
     ? copy.audioNoVoices
     : copy.audioChecking;
 
+  const explanationChapter = pack?.chapter ?? copy.chapterLine;
+  const explanationPage = pack?.sourcePage
+    ? `${copy.pdfPageLabel} ${pack.sourcePage}${pack.printedPage ? ` · ${copy.printedPageLabel} ${pack.printedPage}` : ""}${pack.figureRef ? ` · ${copy.figureLabel} ${pack.figureRef}` : ""}`
+    : copy.noPdfPageDemo;
+  const explanationReviewStatus =
+    pack?.provenance === "reviewed_pack"
+      ? copy.reviewStatusHuman
+      : copy.reviewStatusDemo;
+  const explanationSource = pack?.source ?? "";
+
   return (
     <div className="circuit-workspace">
-      {topology === "unknown_layout" && (
+      {viewMode === "accessible_list_only" && (
         <section className="card warning-card" role="note">
-          <h2 className="section-heading">{copy.unknownLayoutTitle}</h2>
-          <p className="warning-text">{copy.unknownLayoutBody}</p>
+          <h2 className="section-heading">{copy.spatialUnavailableTitle}</h2>
+          <p className="warning-text">{copy.spatialUnavailableBody}</p>
+          {topology === "unknown_layout" && (
+            <p className="warning-text">{copy.unknownLayoutBody}</p>
+          )}
           {omittedLinkCount > 0 && (
             <p className="warning-text">
               {copy.omittedLinksNote(omittedLinkCount)}
@@ -550,9 +628,29 @@ export default function Circuit({
           </div>
 
           {showExplanation && (
-            <p id="part-explanation" className="explanation" lang="hi">
-              {selectedPart.explanationHi}
-            </p>
+            <div className="explanation-panel">
+              <p id="part-explanation" className="explanation" lang="hi">
+                {selectedPart.explanationHi}
+              </p>
+              <dl className="explanation-meta" aria-label={copy.explanationMetaAria}>
+                <div>
+                  <dt>{copy.metaChapter}</dt>
+                  <dd lang={uiLang === "hi" ? "hi" : "en"}>{explanationChapter}</dd>
+                </div>
+                <div>
+                  <dt>{copy.metaPdfPage}</dt>
+                  <dd>{explanationPage}</dd>
+                </div>
+                <div>
+                  <dt>{copy.metaReviewStatus}</dt>
+                  <dd>{explanationReviewStatus}</dd>
+                </div>
+                <div>
+                  <dt>{copy.sourcePrefix}</dt>
+                  <dd lang="en">{explanationSource}</dd>
+                </div>
+              </dl>
+            </div>
           )}
 
           <div className="nav-row">
@@ -595,7 +693,19 @@ export default function Circuit({
         </section>
       )}
 
-      {schematic && (
+      {viewMode === "authorised_raster" && rasterAsset && (
+        <AuthorisedRasterDiagram
+          rasterAsset={rasterAsset}
+          model={model}
+          selectedPartId={selectedPartId}
+          visitedIds={visitedIds}
+          uiLang={uiLang}
+          copy={copy}
+          onSelectPartId={onSelectPartId}
+        />
+      )}
+
+      {viewMode === "simple_series_loop" && schematic && (
         <SchematicDiagram
           schematic={schematic}
           selectedPartId={selectedPartId}

@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai import (
@@ -29,7 +30,7 @@ from ai import (
     UnsupportedModelError,
     generate_studio_draft,
 )
-from models import HealthResponse, LessonPack, PackSummary
+from models import HealthResponse, LessonPack, PackSummary, PublishedVersionInfo
 from pdf import (
     MAX_PDF_BYTES,
     MAX_REQUEST_BYTES,
@@ -48,6 +49,25 @@ from pdf import (
     ensure_runtime_dir,
     render_page,
     save_validated_pdf,
+)
+from store import (
+    DB_PATH,
+    PackNotFoundError,
+    PublishBlockedError,
+    ReviewNotFoundError,
+    RevisionConflictError,
+    StoreError,
+    create_review_draft,
+    get_published_asset_bytes,
+    get_published_pack,
+    get_review,
+    list_published_pack_summaries,
+    list_published_pack_versions,
+    list_reviews,
+    publish_review,
+    revert_published_pack_latest,
+    save_review_revision,
+    seed_fault_demo_draft,
 )
 
 # Resolve relative to this module so starting uvicorn from another folder still works.
@@ -74,6 +94,44 @@ class DraftRequest(BaseModel):
     bypassCache: bool = False
 
 
+class CreateReviewFromDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draftId: str = Field(min_length=1, max_length=64)
+    provenance: str = Field(min_length=1, max_length=48)
+    source: dict
+    content: dict
+    actorRole: str = "content_author"
+    summary: str = "Saved draft to SQLite for human review."
+
+
+class SaveReviewRevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expectedRevision: int = Field(ge=1)
+    actorRole: str = "teacher_reviewer"
+    summary: str = Field(default="Edited draft content.", max_length=300)
+    content: dict
+
+
+class PublishReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expectedRevision: int = Field(ge=1)
+    actorRole: str = "teacher_reviewer"
+    note: str = Field(default="", max_length=400)
+    checklist: dict[str, bool]
+    allowDisplayArtwork: bool = False
+
+
+class RevertPackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    targetVersion: int = Field(ge=1)
+    actorRole: str = "teacher_reviewer"
+    note: str = Field(default="", max_length=400)
+
+
 def load_lesson_packs(fixture_paths: list[Path]) -> dict[str, LessonPack]:
     """Load and strictly validate each JSON fixture file, keyed by pack ID."""
     packs: dict[str, LessonPack] = {}
@@ -98,6 +156,13 @@ def summarize_pack(pack: LessonPack) -> PackSummary:
         provenance=pack.provenance,
         overviewHi=pack.overviewHi,
         partCount=len(pack.diagram.parts),
+        latestVersion=1 if pack.provenance == "original_demo" else None,
+        isOriginalDemo=pack.provenance == "original_demo",
+        chapter=pack.chapter,
+        sourcePage=pack.sourcePage,
+        printedPage=pack.printedPage,
+        figureRef=pack.figureRef,
+        reviewStatus=pack.reviewStatus,
     )
 
 
@@ -141,9 +206,23 @@ def _map_ai_error(exc: LocalAIError) -> HTTPException:
     return HTTPException(status_code=502, detail=str(exc))
 
 
+def _map_store_error(exc: StoreError) -> HTTPException:
+    if isinstance(exc, (ReviewNotFoundError, PackNotFoundError)):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, RevisionConflictError):
+        return HTTPException(
+            status_code=409,
+            detail=str(exc),
+        )
+    if isinstance(exc, PublishBlockedError):
+        return HTTPException(status_code=422, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
 def _build_studio_router(
     expected_token: str,
     runtime_dir: Path,
+    db_path: Path,
     draft_generator: Callable[..., StudioDraftRecord],
 ) -> APIRouter:
     # Native FastAPI max_body_size rejects oversized uploads before multipart buffering.
@@ -190,7 +269,12 @@ def _build_studio_router(
                         )
                     out.write(chunk)
             await file.close()
-            return save_validated_pdf(temp_path, total_bytes, runtime_dir=runtime_dir)
+            return await asyncio.to_thread(
+                save_validated_pdf,
+                temp_path,
+                total_bytes,
+                runtime_dir=runtime_dir,
+            )
         except PDFError as exc:
             temp_path.unlink(missing_ok=True)
             raise _map_pdf_error(exc) from exc
@@ -320,6 +404,89 @@ def _build_studio_router(
             del draft_cache[key]
         return {"deleted": True, "docId": doc_id}
 
+    @router.get("/reviews", dependencies=[Depends(require_studio_bearer)])
+    def get_review_list() -> list[dict]:
+        return list_reviews(db_path=db_path)
+
+    @router.post("/reviews/fault-demo", dependencies=[Depends(require_studio_bearer)])
+    def post_seed_fault_demo() -> dict:
+        return seed_fault_demo_draft(db_path=db_path)
+
+    @router.post("/reviews/from-draft", dependencies=[Depends(require_studio_bearer)])
+    def post_create_review(body: CreateReviewFromDraftRequest) -> dict:
+        allowed_prov = {
+            "original_demo",
+            "live_ai_draft",
+            "previously_generated_draft",
+            "simulated_test_data",
+        }
+        # Never allow incoming drafts to claim reviewed_pack before human review.
+        safe_provenance = (
+            body.provenance if body.provenance in allowed_prov else "previously_generated_draft"
+        )
+        try:
+            return create_review_draft(
+                draft_id=body.draftId,
+                provenance=safe_provenance,
+                source_meta=body.source,
+                content=body.content,
+                actor_role=body.actorRole,
+                summary=body.summary,
+                db_path=db_path,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/reviews/{draft_id}", dependencies=[Depends(require_studio_bearer)])
+    def get_review_detail(draft_id: str) -> dict:
+        try:
+            return get_review(draft_id, db_path=db_path)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @router.put("/reviews/{draft_id}", dependencies=[Depends(require_studio_bearer)])
+    def put_review_revision(draft_id: str, body: SaveReviewRevisionRequest) -> dict:
+        try:
+            return save_review_revision(
+                draft_id=draft_id,
+                expected_revision=body.expectedRevision,
+                content=body.content,
+                actor_role=body.actorRole,
+                summary=body.summary,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @router.post("/reviews/{draft_id}/publish", dependencies=[Depends(require_studio_bearer)])
+    def post_publish_review(draft_id: str, body: PublishReviewRequest) -> dict:
+        try:
+            return publish_review(
+                draft_id=draft_id,
+                expected_revision=body.expectedRevision,
+                actor_role=body.actorRole,
+                checklist=body.checklist,
+                note=body.note,
+                allow_display_artwork=body.allowDisplayArtwork,
+                runtime_dir=runtime_dir,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @router.post("/packs/{pack_id}/revert", dependencies=[Depends(require_studio_bearer)])
+    def post_revert_pack(pack_id: str, body: RevertPackRequest) -> dict:
+        try:
+            return revert_published_pack_latest(
+                pack_id=pack_id,
+                target_version=body.targetVersion,
+                actor_role=body.actorRole,
+                note=body.note,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
     return router
 
 
@@ -328,11 +495,15 @@ def create_app(
     studio_enabled: str | None = None,
     studio_token: str | None = None,
     runtime_dir: Path | None = None,
+    db_path: Path | None = None,
     draft_generator: Callable[..., StudioDraftRecord] | None = None,
 ) -> FastAPI:
     paths = [SAMPLE_PACK_PATH] if fixture_paths is None else fixture_paths
     # Fail fast during startup if a fixture has bad boxes, broken links, or bad traversal.
     packs = load_lesson_packs(paths)
+    # Public read routes need runtime_dir/db_path even when Studio authoring is disabled.
+    target_runtime = RUNTIME_DIR if runtime_dir is None else runtime_dir
+    target_db = DB_PATH if db_path is None else db_path
 
     application = FastAPI(
         title="SparshSTEM API",
@@ -342,30 +513,93 @@ def create_app(
 
     @application.get("/api/health", response_model=HealthResponse)
     def get_health() -> HealthResponse:
-        return HealthResponse(status="ok", packCount=len(packs))
+        published_count = len(list_published_pack_summaries(db_path=target_db))
+        return HealthResponse(status="ok", packCount=len(packs) + published_count)
 
     @application.get("/api/packs", response_model=list[PackSummary])
     def list_packs() -> list[PackSummary]:
-        return [summarize_pack(pack) for pack in packs.values()]
+        # Keep the original demo clearly separate ahead of reviewed immutable packs.
+        demo_summaries = [summarize_pack(pack) for pack in packs.values()]
+        published_summaries = list_published_pack_summaries(db_path=target_db)
+        return [*demo_summaries, *published_summaries]
 
     @application.get("/api/packs/{pack_id}", response_model=LessonPack)
     def get_pack(pack_id: str) -> LessonPack:
         pack = packs.get(pack_id)
-        if pack is None:
+        if pack is not None:
+            return pack.model_copy(update={"isOriginalDemo": True})
+        try:
+            return get_published_pack(pack_id, version=None, db_path=target_db)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @application.get("/api/packs/{pack_id}/versions", response_model=list[PublishedVersionInfo])
+    def get_pack_versions(pack_id: str) -> list[PublishedVersionInfo]:
+        pack = packs.get(pack_id)
+        if pack is not None:
+            return [
+                PublishedVersionInfo(
+                    version=1,
+                    versionTag=pack.version,
+                    schemaVersion=pack.schemaVersion,
+                    createdAt="original_demo",
+                    provenance=pack.provenance,
+                    isLatest=True,
+                    partCount=len(pack.diagram.parts),
+                    assetCount=0,
+                )
+            ]
+        try:
+            return [
+                PublishedVersionInfo.model_validate(item)
+                for item in list_published_pack_versions(pack_id, db_path=target_db)
+            ]
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @application.get("/api/packs/{pack_id}/versions/{version}", response_model=LessonPack)
+    def get_pack_version(pack_id: str, version: int) -> LessonPack:
+        pack = packs.get(pack_id)
+        if pack is not None:
+            if version == 1:
+                return pack.model_copy(update={"isOriginalDemo": True})
             raise HTTPException(
                 status_code=404,
-                detail=f"Lesson pack '{pack_id}' not found.",
+                detail=f"Version {version} not found for lesson pack '{pack_id}'.",
             )
-        return pack
+        try:
+            return get_published_pack(pack_id, version=version, db_path=target_db)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @application.get("/api/packs/{pack_id}/versions/{version}/assets/{asset_id}")
+    def get_pack_asset(pack_id: str, version: int, asset_id: str) -> Response:
+        try:
+            data, media_type = get_published_asset_bytes(
+                pack_id=pack_id,
+                version=version,
+                asset_id=asset_id,
+                runtime_dir=target_runtime,
+                db_path=target_db,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        return Response(
+            content=data,
+            media_type=media_type,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "public, max-age=31536000, immutable",
+            },
+        )
 
     # Authoring routes stay completely disabled unless explicitly opted in with a strong token.
     enabled_val = os.environ.get("STUDIO_ENABLED") if studio_enabled is None else studio_enabled
     token_val = os.environ.get("STUDIO_TOKEN") if studio_token is None else studio_token
     if _is_studio_configured(enabled_val, token_val):
-        target_runtime = RUNTIME_DIR if runtime_dir is None else runtime_dir
         generator = generate_studio_draft if draft_generator is None else draft_generator
         application.include_router(
-            _build_studio_router(token_val.strip(), target_runtime, generator)
+            _build_studio_router(token_val.strip(), target_runtime, target_db, generator)
         )
 
     return application

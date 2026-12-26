@@ -99,3 +99,80 @@ test("Circuit.jsx uses semantic list outside aria-hidden SVG with zero drag hand
   assert.match(circuitSource, /onReplayText/);
   assert.match(circuitSource, /onReturnToOverview/);
 });
+
+test("authorised_raster renders overlays without invented wires and rejects unsafe asset URLs", () => {
+  const unfamiliarDiagram = {
+    id: "diagram_pack_abc_v1",
+    titleHi: "अपरिचित आरेख",
+    altHi: "दो भागों वाला आरेख",
+    layoutMode: "authorised_raster",
+    parts: [
+      {
+        id: "cell_1",
+        kind: "cell",
+        nameHi: "विद्युत सेल",
+        nameEn: "Electric cell",
+        explanationHi: "विभवांतर बनाता है।",
+        box: [0.1, 0.2, 0.25, 0.3],
+      },
+      {
+        id: "bulb_1",
+        kind: "bulb",
+        nameHi: "विद्युत बल्ब",
+        nameEn: "Electric bulb",
+        explanationHi: "प्रकाश देता है।",
+        box: [0.6, 0.2, 0.25, 0.3],
+      },
+    ],
+    links: [
+      {
+        id: "conn_1",
+        fromId: "cell_1",
+        toId: "bulb_1",
+        labelHi: "तार 1: सेल से बल्ब तक",
+      },
+    ],
+    traversal: ["cell_1", "bulb_1"],
+  };
+
+  const safePack = {
+    assets: [
+      {
+        id: "asset_0123456789abcdef",
+        kind: "image",
+        mediaType: "image/png",
+        path: "/api/packs/pack_0123456789abcdef/versions/1/assets/asset_0123456789abcdef",
+        altHi: "समीक्षित आरेख",
+      },
+    ],
+  };
+
+  const rasterModel = buildCircuitModel(unfamiliarDiagram, safePack);
+  assert.equal(rasterModel.viewMode, "authorised_raster");
+  assert.equal(rasterModel.schematic, null);
+  assert.equal(rasterModel.isSampleSchematic, false);
+  assert.equal(rasterModel.rasterAsset.id, "asset_0123456789abcdef");
+
+  const unsafePack = {
+    assets: [
+      {
+        id: "asset_evil",
+        kind: "image",
+        mediaType: "image/png",
+        path: "https://evil.example/image.png",
+        altHi: "Unsafe remote image",
+      },
+    ],
+  };
+  const blockedModel = buildCircuitModel(unfamiliarDiagram, unsafePack);
+  assert.equal(blockedModel.viewMode, "accessible_list_only");
+  assert.equal(blockedModel.schematic, null);
+  assert.equal(blockedModel.rasterAsset, null);
+
+  const listOnlyModel = buildCircuitModel({
+    ...unfamiliarDiagram,
+    layoutMode: "accessible_list_only",
+  });
+  assert.equal(listOnlyModel.viewMode, "accessible_list_only");
+  assert.equal(listOnlyModel.schematic, null);
+});

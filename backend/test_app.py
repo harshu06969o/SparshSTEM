@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
+import os
 import struct
+import subprocess
 import zlib
 from pathlib import Path
 
@@ -24,18 +27,36 @@ from ai import (
     analyze_diagram_png,
     detect_constant_response,
     generate_studio_draft,
+    lookup_ollama_model_digest,
     main as ai_cli_main,
     read_png_dimensions,
 )
 from checks import check_diagram_dict, check_review_content
 from main import SAMPLE_PACK_PATH, create_app, load_lesson_packs
 from models import LessonPack
+from ocr import (
+    OCRBlock,
+    OCRPageResult,
+    analyze_extraction_heuristics,
+    parse_marker_json_page,
+    run_marker_ocr_for_page,
+)
 from pdf import (
     MAX_PDF_BYTES,
     assess_extracted_text,
     cleanup_expired_documents,
     delete_document,
 )
+from speech import (
+    SARVAM_TTS_URL,
+    SpeechAuthError,
+    SpeechConfigError,
+    SpeechNetworkError,
+    SpeechQuotaError,
+    SpeechValidationError,
+    synthesize_with_sarvam,
+)
+from store import PRIVATE_CACHE_SUBDIR, put_cached_draft
 
 client = TestClient(create_app())
 
@@ -1137,3 +1158,688 @@ def test_end_to_end_publish_immutable_versions_assets_revert_and_no_leaks(tmp_pa
 
     assert learner_client.get(f"/api/packs/{pack_id}").json()["version"] == "1.0.0"
     assert learner_client.get(f"/api/packs/{pack_id}/versions/2").json()["diagram"]["parts"][0]["nameHi"] == "विद्युत सेल v2"
+
+
+def test_lookup_ollama_model_digest_tag_only_fallback() -> None:
+    tags_ok = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            json={"models": [{"name": "qwen3-vl:2b", "digest": "sha256:abc123"}]},
+        )
+    )
+    assert lookup_ollama_model_digest("qwen3-vl:2b", transport=tags_ok) == (
+        "sha256:abc123",
+        "ollama_digest",
+    )
+
+    tags_down = httpx.MockTransport(lambda req: httpx.Response(503, text="offline"))
+    assert lookup_ollama_model_digest("qwen3-vl:2b", transport=tags_down) == (
+        None,
+        "tag_only",
+    )
+
+
+def test_draft_cache_keys_persistence_teacher_isolation_eviction_and_delete_cleanup(
+    tmp_path: Path,
+) -> None:
+    token = "test-cache-hardening-token-at-least-32-chars"
+    db_file = tmp_path / "cache.db"
+    runtime_dir = tmp_path / "runtime"
+    headers = {"Authorization": f"Bearer {token}"}
+    calls: list[dict] = []
+    current_digest = ["sha256:digest_v1"]
+
+    def fake_generator(**kwargs):
+        calls.append(kwargs)
+        payload = _valid_studio_draft_payload(
+            f"p{kwargs['source_page']}",
+            bool(kwargs["nearby_context"]),
+            part_name_en=f"Run {len(calls)}",
+        )
+        return generate_studio_draft(
+            **kwargs,
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json={"message": {"content": json.dumps(payload)}})
+            ),
+        )
+
+    def make_client(prompt_ver: str = "studio-draft-v1") -> TestClient:
+        return TestClient(
+            create_app(
+                studio_enabled="1",
+                studio_token=token,
+                runtime_dir=runtime_dir,
+                db_path=db_file,
+                draft_generator=fake_generator,
+                prompt_version=prompt_ver,
+                model_digest_lookup=lambda _tag: (current_digest[0], "ollama_digest"),
+            )
+        )
+
+    c1 = make_client("studio-draft-v1")
+    pdf_bytes = _make_minimal_pdf("Cache hardening PDF", page_count=1)
+    doc_id = c1.post(
+        "/api/studio/documents",
+        headers=headers,
+        files={"file": ("private.pdf", pdf_bytes, "application/pdf")},
+    ).json()["docId"]
+
+    base_req = {
+        "docId": doc_id,
+        "pageNumber": 1,
+        "box": [0.1, 0.05, 0.5, 0.25],
+        "nearbyContext": "विद्युत सेल",
+        "edition": "local-upload",
+        "language": "hi",
+        "bypassCache": False,
+    }
+
+    # 1) First generation is a live miss.
+    r1 = c1.post("/api/studio/drafts", headers=headers, json=base_req).json()
+    assert r1["cacheHit"] is False
+    assert r1["provenance"] == "live_ai_draft"
+    assert r1["status"] == "ready_for_review"
+    assert r1["modelDigest"] == "sha256:digest_v1"
+    assert r1["modelDigestSource"] == "ollama_digest"
+    assert r1["generatedAt"]
+    orig_time = r1["generatedAt"]
+    assert len(calls) == 1
+
+    # 2) Same input with extra whitespace hits cache and keeps original generatedAt.
+    r2 = c1.post(
+        "/api/studio/drafts",
+        headers=headers,
+        json={**base_req, "nearbyContext": "  विद्युत   सेल\n"},
+    ).json()
+    assert r2["cacheHit"] is True
+    assert r2["provenance"] == "previously_generated_draft"
+    assert r2["status"] == "cached"
+    assert r2["generatedAt"] == orig_time
+    assert len(calls) == 1
+
+    # 3) Fresh server instance still hits persistent SQLite cache.
+    c_restart = make_client("studio-draft-v1")
+    r_restart = c_restart.post("/api/studio/drafts", headers=headers, json=base_req).json()
+    assert r_restart["cacheHit"] is True
+    assert r_restart["generatedAt"] == orig_time
+    assert len(calls) == 1
+
+    # 4) Teacher edits in review_drafts stay completely separate from cached generation.
+    review_id = f"review_{r1['draftId']}"
+    created = c_restart.post(
+        "/api/studio/reviews/from-draft",
+        headers=headers,
+        json={
+            "draftId": review_id,
+            "provenance": r1["provenance"],
+            "source": {
+                "sourceDocId": doc_id,
+                "sourcePage": 1,
+                "edition": "local-upload",
+                "cropImageBase64": r1["cropImageBase64"],
+                "allowedEvidenceRefs": r1["evidenceRefsAllowed"],
+            },
+            "content": r1["draft"],
+        },
+    ).json()
+    edited_content = copy.deepcopy(created["content"])
+    edited_content["parts"][0]["nameHi"] = "शिक्षक द्वारा बदला नाम"
+    c_restart.put(
+        f"/api/studio/reviews/{review_id}",
+        headers=headers,
+        json={
+            "expectedRevision": created["revision"],
+            "actorRole": "teacher_reviewer",
+            "content": edited_content,
+        },
+    )
+    still_cached = c_restart.post("/api/studio/drafts", headers=headers, json=base_req).json()
+    assert still_cached["draft"]["parts"][0]["nameHi"] == "विद्युत सेल"
+    assert len(calls) == 1
+
+    # 5) Changing crop box, prompt version, language, edition, or model digest triggers misses.
+    c_restart.post("/api/studio/drafts", headers=headers, json={**base_req, "box": [0.12, 0.08, 0.5, 0.25]})
+    assert len(calls) == 2
+
+    c_v2_prompt = make_client("studio-draft-v2")
+    c_v2_prompt.post("/api/studio/drafts", headers=headers, json=base_req)
+    assert len(calls) == 3
+
+    c_restart.post("/api/studio/drafts", headers=headers, json={**base_req, "language": "en"})
+    assert len(calls) == 4
+
+    c_restart.post("/api/studio/drafts", headers=headers, json={**base_req, "edition": "ncert-2025"})
+    assert len(calls) == 5
+
+    current_digest[0] = "sha256:digest_v2"
+    c_restart.post("/api/studio/drafts", headers=headers, json=base_req)
+    assert len(calls) == 6
+
+    # 6) Force regeneration bypasses cache.
+    forced = c_restart.post("/api/studio/drafts", headers=headers, json={**base_req, "bypassCache": True}).json()
+    assert forced["cacheHit"] is False
+    assert forced["cacheBypassed"] is True
+    assert len(calls) == 7
+
+    # 7) Bounded eviction removes oldest cached row and its derived PNG file.
+    tiny_png = _make_solid_png(16, 16, (255, 255, 255))
+    put_cached_draft("k1" * 32, r1, tiny_png, "a", runtime_dir=runtime_dir, db_path=db_file, max_entries=2)
+    put_cached_draft("k2" * 32, r1, tiny_png, "b", runtime_dir=runtime_dir, db_path=db_file, max_entries=2)
+    final_count = put_cached_draft("k3" * 32, r1, tiny_png, "c", runtime_dir=runtime_dir, db_path=db_file, max_entries=2)
+    assert final_count == 2
+
+    # 8) Deleting source PDF removes associated cached drafts, derived cache PNGs, and unpublished raw crops.
+    cache_dir = runtime_dir / PRIVATE_CACHE_SUBDIR
+    assert cache_dir.exists() and any(cache_dir.glob("*.png"))
+    del_resp = c_restart.delete(f"/api/studio/documents/{doc_id}", headers=headers)
+    assert del_resp.status_code == 200
+    assert del_resp.json()["removedCachedDrafts"] >= 1
+    assert del_resp.json()["scrubbedUnpublishedCrops"] == 1
+    assert list(cache_dir.glob("*.png")) == []
+
+    review_after_del = c_restart.get(f"/api/studio/reviews/{review_id}", headers=headers).json()
+    assert "cropImageBase64" not in review_after_del["source"]
+    assert review_after_del["source"]["sourceDeleted"] is True
+
+    # 9) Existing learner lesson remains usable even when local Ollama is offline (503).
+    def offline_gen(**_kwargs):
+        raise OllamaRequestError("Ollama offline")
+
+    offline_client = TestClient(
+        create_app(
+            studio_enabled="1",
+            studio_token=token,
+            runtime_dir=runtime_dir,
+            db_path=db_file,
+            draft_generator=offline_gen,
+        )
+    )
+    assert offline_client.get("/api/packs/vidyut-demo-simple-circuit").status_code == 200
+    doc2 = offline_client.post(
+        "/api/studio/documents",
+        headers=headers,
+        files={"file": ("p.pdf", pdf_bytes, "application/pdf")},
+    ).json()["docId"]
+    assert offline_client.post("/api/studio/drafts", headers=headers, json={**base_req, "docId": doc2}).status_code == 503
+    assert offline_client.get("/api/packs/vidyut-demo-simple-circuit").status_code == 200
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_LIVE_AI_SMOKE") != "1",
+    reason="Opt-in live Ollama smoke check (set RUN_LIVE_AI_SMOKE=1 after installing Ollama).",
+)
+def test_live_ollama_draft_smoke_opt_in() -> None:
+    png = _make_solid_png(128, 128, (255, 255, 255))
+    result = generate_studio_draft(
+        crop_png_bytes=png,
+        source_doc_id="0" * 32,
+        source_page=1,
+        nearby_context="विद्युत परिपथ परीक्षण",
+    )
+    assert result.provenance == "live_ai_draft"
+    assert result.status in ("ready_for_review", "unsupported")
+
+
+def test_ocr_adapter_missing_timeout_invalid_and_valid_json_normalization(
+    tmp_path: Path,
+) -> None:
+    fake_pdf = tmp_path / "page.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    # 1) Missing executable returns honest unavailable status (no startup crash).
+    missing = run_marker_ocr_for_page(
+        fake_pdf, 1, executable_path=tmp_path / "missing_marker.exe"
+    )
+    assert missing.status == "unavailable"
+    assert missing.extractionMethod == "unavailable"
+
+    # 2) FileNotFoundError and TimeoutExpired are handled cleanly.
+    def raise_missing(_cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("no marker")
+
+    assert (
+        run_marker_ocr_for_page(fake_pdf, 1, runner=raise_missing).status == "unavailable"
+    )
+
+    def raise_timeout(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+    timed_out = run_marker_ocr_for_page(fake_pdf, 1, timeout_seconds=5, runner=raise_timeout)
+    assert timed_out.status == "timeout"
+
+    # 3) Non-zero exit code, missing JSON, and malformed JSON fail safely.
+    bad_exit = run_marker_ocr_for_page(
+        fake_pdf,
+        1,
+        runner=lambda cmd, t: subprocess.CompletedProcess(cmd, 1, "", "boom"),
+    )
+    assert bad_exit.status == "failed"
+
+    no_json = run_marker_ocr_for_page(
+        fake_pdf,
+        1,
+        runner=lambda cmd, t: subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    assert no_json.status == "invalid_output"
+
+    def write_bad_json(cmd: list[str], _t: float) -> subprocess.CompletedProcess[str]:
+        out_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        (out_dir / "out.json").write_text("{not-json", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    assert run_marker_ocr_for_page(fake_pdf, 1, runner=write_bad_json).status == "invalid_output"
+
+    # 4) Valid Marker JSON strips HTML safely, uses 0-indexed --page_range, and normalizes bbox once.
+    seen_cmd: list[str] = []
+    marker_tree = {
+        "children": [
+            {
+                "id": "/page/0/Page/0",
+                "block_type": "Page",
+                "bbox": [0, 0, 1000, 1000],
+                "children": [
+                    {
+                        "id": "/page/0/Text/1",
+                        "block_type": "Text",
+                        "bbox": [100, 200, 400, 300],
+                        "html": "<p>प्रतिरोध R = 12.5 Ω <script>alert(1)</script></p>",
+                    }
+                ],
+            }
+        ]
+    }
+
+    def write_valid_json(cmd: list[str], _t: float) -> subprocess.CompletedProcess[str]:
+        seen_cmd.extend(cmd)
+        out_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        (out_dir / "page.json").write_text(json.dumps(marker_tree, ensure_ascii=False), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    ok = run_marker_ocr_for_page(fake_pdf, 1, runner=write_valid_json)
+    assert seen_cmd[seen_cmd.index("--output_format") + 1] == "json"
+    assert seen_cmd[seen_cmd.index("--page_range") + 1] == "0"
+    assert ok.status == "ok"
+    assert ok.extractionMethod == "marker_surya_local"
+    assert ok.pageNumber == 1
+    assert len(ok.blocks) == 1
+    assert ok.blocks[0].box == (0.1, 0.2, 0.3, 0.1)
+    assert "प्रतिरोध R = 12.5 Ω" in ok.blocks[0].text
+    assert "<p>" not in ok.blocks[0].text
+    assert "<script>" not in ok.blocks[0].text
+    assert "heuristics only" in ok.heuristicNote.lower()
+
+
+def test_ocr_heuristics_hindi_decimals_powers_omega_and_missing_units() -> None:
+    noisy = "अ\ufffdब ीव क् R = 5 और 10^ -3 तथा 2 . 5 Ω"
+    codes = {flag.code for flag in analyze_extraction_heuristics(noisy)}
+    assert "replacement_char" in codes
+    assert "broken_devanagari" in codes
+    assert "missing_unit" in codes
+    assert "suspicious_exponent" in codes
+    assert "suspicious_decimal" in codes
+
+    clean_ref = "विद्युत प्रतिरोध R = 12.5 Ω, धारा I = 0.5 A, विभवांतर V = 6.25 V।"
+    clean_codes = {flag.code for flag in analyze_extraction_heuristics(clean_ref)}
+    assert "replacement_char" not in clean_codes
+    assert "missing_unit" not in clean_codes
+    assert "suspicious_exponent" not in clean_codes
+    assert "suspicious_decimal" not in clean_codes
+
+
+def test_studio_ocr_endpoint_auth_and_page_validation(tmp_path: Path) -> None:
+    token = "test-ocr-endpoint-token-at-least-32-chars"
+    headers = {"Authorization": f"Bearer {token}"}
+    pdf_bytes = _make_minimal_pdf("OCR endpoint test", page_count=1)
+
+    studio_default = TestClient(
+        create_app(studio_enabled="1", studio_token=token, runtime_dir=tmp_path)
+    )
+    assert studio_default.post("/api/studio/documents/bad/ocr", json={"pageNumber": 1}).status_code == 401
+
+    doc_id = studio_default.post(
+        "/api/studio/documents",
+        headers=headers,
+        files={"file": ("ocr.pdf", pdf_bytes, "application/pdf")},
+    ).json()["docId"]
+
+    assert (
+        studio_default.post(
+            f"/api/studio/documents/{doc_id}/ocr",
+            headers=headers,
+            json={"pageNumber": 9},
+        ).status_code
+        == 422
+    )
+
+    unavailable = studio_default.post(
+        f"/api/studio/documents/{doc_id}/ocr",
+        headers=headers,
+        json={"pageNumber": 1},
+    )
+    assert unavailable.status_code == 200
+    assert unavailable.json()["status"] == "unavailable"
+    # Core learning endpoint stays unaffected without optional OCR package.
+    assert studio_default.get("/api/packs/vidyut-demo-simple-circuit").status_code == 200
+
+    injected = TestClient(
+        create_app(
+            studio_enabled="1",
+            studio_token=token,
+            runtime_dir=tmp_path,
+            ocr_runner=lambda _path, page_num: OCRPageResult(
+                status="ok",
+                extractionMethod="marker_surya_local",
+                pageNumber=page_num,
+                elapsedSeconds=0.42,
+                blocks=[
+                    OCRBlock(
+                        id="b1",
+                        blockType="Text",
+                        text="प्रतिरोध R = 12.5 Ω",
+                        box=(0.1, 0.2, 0.3, 0.1),
+                        pageNumber=page_num,
+                        extractionMethod="marker_surya_local",
+                    )
+                ],
+                combinedText="प्रतिरोध R = 12.5 Ω",
+                flags=[],
+            ),
+        )
+    )
+    ok_resp = injected.post(
+        f"/api/studio/documents/{doc_id}/ocr",
+        headers=headers,
+        json={"pageNumber": 1},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["extractionMethod"] == "marker_surya_local"
+    assert ok_resp.json()["blocks"][0]["text"] == "प्रतिरोध R = 12.5 Ω"
+
+
+def _make_minimal_wav(duration_samples: int = 2205, sample_rate: int = 22050) -> bytes:
+    """Create a valid silent PCM mono WAV file completely in memory for tests."""
+    data_size = duration_samples * 2
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sample_rate,
+        sample_rate * 2,
+        2,
+        16,
+        b"data",
+        data_size,
+    )
+    return header + b"\x00" * data_size
+
+
+def test_speech_sarvam_contract_errors_and_retries() -> None:
+    wav_bytes = _make_minimal_wav()
+    wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+
+    # Rejects missing billing confirmation, incompatible speaker, and non-hi-IN language.
+    with pytest.raises(SpeechConfigError):
+        synthesize_with_sarvam("एमीटर", api_key="test-key", confirm_billable=False)
+    with pytest.raises(SpeechConfigError):
+        synthesize_with_sarvam(
+            "एमीटर",
+            model="bulbul:v3",
+            speaker="shubh_hi_conv",
+            api_key="test-key",
+            confirm_billable=True,
+        )
+    with pytest.raises(SpeechConfigError):
+        synthesize_with_sarvam(
+            "Ammeter",
+            language_code="en-IN",
+            api_key="test-key",
+            confirm_billable=True,
+        )
+
+    # Verified current REST request/response contract (uses `language_code` + `audios[]`).
+    seen_requests: list[httpx.Request] = []
+
+    def ok_handler(req: httpx.Request) -> httpx.Response:
+        seen_requests.append(req)
+        return httpx.Response(
+            200,
+            json={"request_id": "req_test_001", "audios": [wav_b64]},
+        )
+
+    res = synthesize_with_sarvam(
+        "एमीटर विद्युत धारा मापता है।",
+        model="bulbul:v3",
+        speaker="shubh",
+        language_code="hi-IN",
+        codec="wav",
+        api_key="server-secret-only",
+        confirm_billable=True,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    assert len(seen_requests) == 1
+    req = seen_requests[0]
+    assert str(req.url) == SARVAM_TTS_URL
+    assert req.headers["api-subscription-key"] == "server-secret-only"
+    body = json.loads(req.content.decode("utf-8"))
+    assert body["language_code"] == "hi-IN"
+    assert "target_language_code" not in body
+    assert body["model"] == "bulbul:v3"
+    assert body["speaker"] == "shubh"
+    assert body["output_audio_codec"] == "wav"
+    assert res["audioBytes"] == wav_bytes
+    assert res["mediaType"] == "audio/wav"
+    assert res["paidChars"] == len("एमीटर विद्युत धारा मापता है।")
+
+    # 401 and 402 fail immediately without wasting retries.
+    auth_calls = 0
+
+    def auth_fail(req: httpx.Request) -> httpx.Response:
+        nonlocal auth_calls
+        auth_calls += 1
+        return httpx.Response(401, json={"error": "invalid key"})
+
+    with pytest.raises(SpeechAuthError):
+        synthesize_with_sarvam("एमीटर", api_key="bad", confirm_billable=True, transport=httpx.MockTransport(auth_fail))
+    assert auth_calls == 1
+
+    with pytest.raises(SpeechQuotaError):
+        synthesize_with_sarvam(
+            "एमीटर",
+            api_key="k",
+            confirm_billable=True,
+            transport=httpx.MockTransport(lambda _r: httpx.Response(402, text="quota")),
+        )
+
+    # Network loss retries up to cap and fails cleanly.
+    net_calls = 0
+
+    def net_fail(req: httpx.Request) -> httpx.Response:
+        nonlocal net_calls
+        net_calls += 1
+        raise httpx.ConnectError("offline", request=req)
+
+    with pytest.raises(SpeechNetworkError):
+        synthesize_with_sarvam(
+            "एमीटर",
+            api_key="k",
+            confirm_billable=True,
+            max_retries=2,
+            transport=httpx.MockTransport(net_fail),
+        )
+    assert net_calls == 3
+
+    # Corrupt audio disguised as base64 is rejected.
+    bad_wav = base64.b64encode(b"<html>not audio bytes</html>").decode("ascii")
+    with pytest.raises(SpeechValidationError):
+        synthesize_with_sarvam(
+            "एमीटर",
+            api_key="k",
+            confirm_billable=True,
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"audios": [bad_wav]})),
+        )
+
+
+def test_speech_import_dedup_invalidation_clone_and_incomplete_publish(tmp_path: Path) -> None:
+    token = "test-speech-token-with-at-least-32-chars"
+    headers = {"Authorization": f"Bearer {token}"}
+    db_file = tmp_path / "speech.db"
+    runtime_dir = tmp_path / "runtime"
+    wav_bytes = _make_minimal_wav()
+    synth_calls: list[str] = []
+
+    def stub_tts(**kwargs) -> dict:
+        synth_calls.append(kwargs["text"])
+        return {
+            "audioBytes": wav_bytes,
+            "mediaType": "audio/wav",
+            "ext": ".wav",
+            "byteLength": len(wav_bytes),
+            "sha256": "unused",
+            "paidChars": len(kwargs["text"]),
+            "providerRequestId": "stub_req_1",
+            "model": kwargs["model"],
+            "speaker": kwargs["speaker"],
+            "languageCode": kwargs["language_code"],
+            "codec": kwargs["codec"],
+        }
+
+    # App starts fine without SARVAM_API_KEY configured.
+    studio_client = TestClient(
+        create_app(
+            studio_enabled="1",
+            studio_token=token,
+            runtime_dir=runtime_dir,
+            db_path=db_file,
+            tts_synthesizer=stub_tts,
+        )
+    )
+    seeded = studio_client.post("/api/studio/reviews/fault-demo", headers=headers).json()
+    fixed = copy.deepcopy(seeded["content"])
+    fixed["connections"][1]["toId"] = "bulb_1"
+    fixed["connections"][1]["certainty"] = "observed"
+    fixed["unresolvedItems"] = []
+    saved = studio_client.put(
+        f"/api/studio/reviews/{seeded['draftId']}",
+        headers=headers,
+        json={"expectedRevision": 1, "actorRole": "teacher_reviewer", "content": fixed},
+    ).json()
+    full_checks = {
+        "confirmedLabels": True,
+        "confirmedRelationships": True,
+        "confirmedWirePaths": True,
+        "confirmedExplanations": True,
+    }
+    pub_v1 = studio_client.post(
+        f"/api/studio/reviews/{seeded['draftId']}/publish",
+        headers=headers,
+        json={"expectedRevision": saved["revision"], "actorRole": "teacher_reviewer", "checklist": full_checks},
+    ).json()
+    pack_id = pub_v1["publication"]["packId"]
+
+    # Clone immutable v1 into a new draft to attach audio without mutating v1.
+    cloned = studio_client.post(
+        f"/api/studio/packs/{pack_id}/clone-draft",
+        headers=headers,
+        json={"sourceVersion": 1, "actorRole": "teacher_reviewer"},
+    ).json()
+    clone_id = cloned["draftId"]
+    assert clone_id.startswith("clone_")
+
+    targets_resp = studio_client.get(f"/api/studio/audio/targets/{clone_id}", headers=headers)
+    assert targets_resp.status_code == 200
+    t_data = targets_resp.json()
+    assert t_data["dryRun"]["charactersToBill"] > 0
+    assert any(t["clipId"] == "part_ammeter_1" for t in t_data["targets"])
+
+    # Import approved human Hindi recording for part_ammeter_1.
+    imported = studio_client.post(
+        "/api/studio/audio/import",
+        headers=headers,
+        data={"draftId": clone_id, "clipId": "part_ammeter_1", "actorRole": "content_author"},
+        files={"file": ("raw-name.wav", wav_bytes, "audio/wav")},
+    )
+    assert imported.status_code == 200
+    clip_rec = imported.json()
+    assert clip_rec["sourceType"] == "human_recording"
+    assert clip_rec["reviewStatus"] == "pending_review"
+    assert clip_rec["paidChars"] == 0
+
+    # Private preview requires Bearer token.
+    assert studio_client.get(f"/api/studio/audio/clips/{clip_rec['clipRecordId']}/preview").status_code == 401
+    prev = studio_client.get(f"/api/studio/audio/clips/{clip_rec['clipRecordId']}/preview", headers=headers)
+    assert prev.status_code == 200
+    assert prev.headers["content-type"] == "audio/wav"
+    assert prev.headers["x-content-type-options"] == "nosniff"
+
+    # Deduplication prevents charging twice for the same text/voice/language/version.
+    syn1 = studio_client.post(
+        "/api/studio/audio/synthesize",
+        headers=headers,
+        json={"draftId": clone_id, "clipId": "overview", "confirmBillable": True},
+    ).json()
+    syn2 = studio_client.post(
+        "/api/studio/audio/synthesize",
+        headers=headers,
+        json={"draftId": clone_id, "clipId": "overview", "confirmBillable": True},
+    ).json()
+    assert syn1["reusedFromCache"] is False and syn1["paidChars"] > 0
+    assert syn2["reusedFromCache"] is True and syn2["paidChars"] == 0
+    assert len(synth_calls) == 1
+
+    # Approve & permit ONLY part_ammeter_1 -> v2 publishes with honest incomplete audioCoverage!
+    approved = studio_client.post(
+        f"/api/studio/audio/clips/{clip_rec['clipRecordId']}/review",
+        headers=headers,
+        json={"decision": "approved", "permitted": True, "actorRole": "teacher_reviewer"},
+    )
+    assert approved.status_code == 200
+
+    pub_v2 = studio_client.post(
+        f"/api/studio/reviews/{clone_id}/publish",
+        headers=headers,
+        json={"expectedRevision": cloned["revision"], "actorRole": "teacher_reviewer", "checklist": full_checks},
+    ).json()
+    assert pub_v2["publication"]["latestVersion"] == 2
+
+    v1 = studio_client.get(f"/api/packs/{pack_id}/versions/1").json()
+    v2 = studio_client.get(f"/api/packs/{pack_id}/versions/2").json()
+    assert v1["assets"] is None
+    assert len(v2["assets"]) == 1
+    audio_asset = v2["assets"][0]
+    assert audio_asset["kind"] == "audio"
+    assert audio_asset["mediaType"] == "audio/wav"
+    assert audio_asset["byteLength"] == len(wav_bytes)
+    assert audio_asset["sourceType"] == "human_recording"
+    assert v2["audioCoverage"]["completeOfflineNarration"] is False
+    assert "overview" in v2["audioCoverage"]["missingEssentialClipIds"]
+
+    # Serve published allowlisted audio asset with exact MIME + nosniff.
+    audio_resp = studio_client.get(audio_asset["path"])
+    assert audio_resp.status_code == 200
+    assert audio_resp.headers["content-type"] == "audio/wav"
+    assert audio_resp.headers["x-content-type-options"] == "nosniff"
+    assert audio_resp.content == wav_bytes
+
+    # Changing ammeter_1 phrase automatically invalidates its staged clip and blocks re-approval.
+    changed = copy.deepcopy(pub_v2["content"])
+    changed["parts"][3]["inferredPurposeHi"] = "बदली हुई व्याख्या — अब नया ऑडियो चाहिए।"
+    studio_client.put(
+        f"/api/studio/reviews/{clone_id}",
+        headers=headers,
+        json={"expectedRevision": pub_v2["revision"], "actorRole": "teacher_reviewer", "content": changed},
+    )
+    after_edit_clips = studio_client.get(f"/api/studio/audio/targets/{clone_id}", headers=headers).json()["stagedClips"]
+    ammeter_clip = next(c for c in after_edit_clips if c["clipRecordId"] == clip_rec["clipRecordId"])
+    assert ammeter_clip["reviewStatus"] == "invalidated"
+    assert ammeter_clip["permitted"] is False
+    reapprove = studio_client.post(
+        f"/api/studio/audio/clips/{clip_rec['clipRecordId']}/review",
+        headers=headers,
+        json={"decision": "approved", "permitted": True, "actorRole": "teacher_reviewer"},
+    )
+    assert reapprove.status_code == 422

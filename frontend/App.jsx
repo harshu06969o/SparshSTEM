@@ -126,6 +126,9 @@ const UI_COPY = {
     narrationToggleOff: "○ ऐप वाचन: बंद",
     narrationTalkBackNote: "TalkBack के ऊपर न बोलने के लिए ऐप वाचन डिफ़ॉल्ट रूप से बंद रहता है। चालू करने पर भी ऑडियो अपने-आप नहीं चलता।",
     audioSourceReviewed: "स्रोत: समीक्षित स्थानीय ऑडियो।",
+    audioIncompleteNotice: (missing) =>
+      `अधूरा ऑफ़लाइन ऑडियो: ${missing} आवश्यक क्लिप उपलब्ध नहीं हैं। पूरा हिन्दी पाठ नीचे उपलब्ध है।`,
+    audioCompleteNotice: "सभी आवश्यक समीक्षित ऑफ़लाइन ऑडियो क्लिप उपलब्ध हैं।",
     audioSourceSpeech: (name) => `अस्थायी ब्राउज़र आवाज़ (hi-IN): ${name || "हिन्दी"}`,
     audioMissingEngine: "इस डिवाइस पर ब्राउज़र आवाज़ इंजन उपलब्ध नहीं है। पूरा हिन्दी पाठ नीचे उपलब्ध है।",
     audioNoVoices: "अभी कोई hi-IN आवाज़ लोड नहीं हुई है। पूरा हिन्दी पाठ नीचे उपलब्ध है।",
@@ -229,6 +232,9 @@ const UI_COPY = {
     narrationToggleOff: "○ App narration: Off",
     narrationTalkBackNote: "App narration starts off so it does not speak over TalkBack. Turning it on never auto-plays.",
     audioSourceReviewed: "Source: Reviewed local audio.",
+    audioIncompleteNotice: (missing) =>
+      `Incomplete offline narration: ${missing} essential clip(s) missing. Full Hindi transcript remains available below.`,
+    audioCompleteNotice: "All essential reviewed offline narration clips are present.",
     audioSourceSpeech: (name) => `Temporary browser voice (hi-IN): ${name || "Hindi"}`,
     audioMissingEngine: "No browser speech engine is available on this device. The full Hindi transcript remains available below.",
     audioNoVoices: "No hi-IN voice is loaded yet. The full Hindi transcript remains available below.",
@@ -660,6 +666,21 @@ export default function App() {
     setReloadCount((count) => count + 1);
   }
 
+  function handleOpenReleasedLesson(packId) {
+    // Explicit failure-recovery route opens a real released lesson with its true provenance.
+    audioRef.current?.stop("view_change");
+    if (packId) {
+      setSelectedPackId(packId);
+      setSelectedVersion(null);
+      updateLearnerUrl(packId, null);
+    }
+    setViewMode("lesson");
+    if (typeof window !== "undefined") {
+      window.location.hash = "";
+    }
+    setReloadCount((count) => count + 1);
+  }
+
   function handleSelectPack(nextPackId) {
     if (!nextPackId || nextPackId === pack?.id) {
       return;
@@ -740,7 +761,10 @@ export default function App() {
       </header>
 
       {viewMode === "studio" ? (
-        <Studio onBackToLesson={handleBackToLesson} />
+        <Studio
+          onBackToLesson={handleBackToLesson}
+          onOpenReleasedLesson={handleOpenReleasedLesson}
+        />
       ) : (
         <main id="main-content" tabIndex={-1} className="study-main">
         {status === "loading" && (

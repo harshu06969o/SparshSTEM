@@ -4,10 +4,12 @@ import {
   createReviewFromDraft,
   cropStudioPage,
   deleteStudioPdf,
+  fetchPackList,
   fetchStudioPage,
   fetchStudioReview,
   generateStudioDraft,
   listStudioReviews,
+  runStudioOcr,
   seedFaultDemoReview,
   uploadStudioPdf,
 } from "./api.js";
@@ -53,26 +55,78 @@ function normalizedPointFromPointer(event, imgElement) {
   };
 }
 
-function draftStatusLabel(status) {
+function draftStatusLabel(status, record) {
   if (status === "generating") {
     return "Generating draft (exact percentage unavailable)";
-  }
-  if (status === "ready_for_review") {
-    return "Ready for review · Live AI draft";
-  }
-  if (status === "cached") {
-    return "Cached · Previously generated draft";
-  }
-  if (status === "unsupported") {
-    return "Unsupported (no circuit visible)";
   }
   if (status === "failed") {
     return "Failed — previous draft kept if available";
   }
+  const origTime = record?.generatedAt ? ` · ${record.generatedAt}` : "";
+  if (status === "cached" || record?.cacheHit) {
+    return `Previously generated${origTime} · Previously generated draft`;
+  }
+  if (status === "unsupported") {
+    return `Live generation${origTime} · Unsupported (no circuit visible)`;
+  }
+  if (status === "ready_for_review") {
+    return `Live generation${origTime} · Ready for review`;
+  }
   return "Not generated yet";
 }
 
-export default function Studio({ onBackToLesson }) {
+function buildSafeJudgeExcerpt(draftRecord, isManualCorrection, activeReview, extractionMethod) {
+  if (!draftRecord) {
+    return null;
+  }
+  const parts = draftRecord.draft?.parts ?? [];
+  const connections = draftRecord.draft?.connections ?? [];
+  const unresolved = draftRecord.draft?.unresolvedItems ?? [];
+  const graphErrors = draftRecord.graphErrors ?? [];
+  // Keep excerpt strictly free of credentials, tokens, doc IDs, filenames, and file paths.
+  return {
+    origin: draftRecord.cacheHit ? "Previously generated" : "Live generation",
+    provenance: draftRecord.provenance,
+    originalGeneratedAt: draftRecord.generatedAt || "unknown",
+    elapsedSeconds: draftRecord.elapsedSeconds,
+    modelTag: draftRecord.modelTag,
+    modelDigestSource: draftRecord.modelDigestSource ?? "tag_only",
+    language: draftRecord.language ?? "hi",
+    promptVersion: draftRecord.promptVersion ?? "studio-draft-v1",
+    schemaVersion: draftRecord.schemaVersion ?? "draft-1.0",
+    edition: draftRecord.edition,
+    sourcePage: draftRecord.sourcePage,
+    cropBoxNormalized: draftRecord.cropBox ?? [],
+    cropPixels:
+      draftRecord.cropWidth && draftRecord.cropHeight
+        ? [draftRecord.cropWidth, draftRecord.cropHeight]
+        : null,
+    repairAttempted: Boolean(draftRecord.repairAttempted),
+    counts: {
+      detectedParts: parts.length,
+      proposedConnections: connections.length,
+      unresolvedItems: unresolved.length,
+      validationIssues: graphErrors.length,
+      cacheEntriesStored: draftRecord.cacheEntryCount ?? null,
+    },
+    teacherChanges: {
+      extractionMethod,
+      manualContextEdited: Boolean(isManualCorrection),
+      reviewRevision: activeReview?.revision ?? null,
+      reviewHistoryEntries: activeReview?.history?.length ?? 0,
+    },
+    detectedParts: parts.map((p) => ({ id: p.id, kind: p.kind, nameHi: p.nameHi, box: p.box })),
+    proposedConnections: connections.map((c) => ({
+      id: c.id,
+      fromId: c.fromId,
+      toId: c.toId,
+      certainty: c.certainty,
+    })),
+    validationIssues: graphErrors,
+  };
+}
+
+export default function Studio({ onBackToLesson, onOpenReleasedLesson }) {
   // Token stays strictly in React session memory — never browser storage, URL, or logs.
   const [token, setToken] = useState("");
   const [selectedFile, setSelectedFile] = useState(null);
@@ -84,6 +138,9 @@ export default function Studio({ onBackToLesson }) {
   const [crop, setCrop] = useState(DEFAULT_CROP);
   const [cropResult, setCropResult] = useState(null);
   const [editedText, setEditedText] = useState("");
+  const [extractionMethod, setExtractionMethod] = useState("native_pdf");
+  const [ocrResult, setOcrResult] = useState(null);
+  const [ocrBusy, setOcrBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
@@ -118,6 +175,8 @@ export default function Studio({ onBackToLesson }) {
       setPageNumber(rendered.pageNumber);
       setPageData(rendered);
       setEditedText(rendered.extractedText || "");
+      setExtractionMethod("native_pdf");
+      setOcrResult(null);
       setStatusMessage(`Loaded page ${rendered.pageNumber} of ${rendered.pageCount}.`);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "Could not render PDF page.");
@@ -174,6 +233,8 @@ export default function Studio({ onBackToLesson }) {
       setPageData(null);
       setCropResult(null);
       setEditedText("");
+      setExtractionMethod("native_pdf");
+      setOcrResult(null);
       setDraftRecord(null);
       setDraftStatus("idle");
       setDraftError("");
@@ -338,6 +399,59 @@ export default function Studio({ onBackToLesson }) {
     }
   }
 
+  async function handleImproveExtraction() {
+    if (!docMeta || !pageData || !hasToken || ocrBusy) {
+      return;
+    }
+    setOcrBusy(true);
+    setErrorMessage("");
+    try {
+      const result = await runStudioOcr(docMeta.docId, pageData.pageNumber, token.trim());
+      setOcrResult(result);
+      if (result.status === "ok") {
+        setStatusMessage(
+          `Optional Marker + Surya extraction completed in ${result.elapsedSeconds}s (${result.blocks.length} block(s)). Compare side by side before choosing.`
+        );
+      } else {
+        setStatusMessage(
+          result.message ||
+            "Optional OCR is unavailable. Use confirmed manual transcription; original crop is still sent to vision."
+        );
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Optional OCR request failed.");
+    } finally {
+      setOcrBusy(false);
+    }
+  }
+
+  function handleKeepNativeText() {
+    if (!pageData) {
+      return;
+    }
+    setEditedText(pageData.extractedText);
+    setExtractionMethod("native_pdf");
+    setStatusMessage("Kept native PDF text (extractionMethod: native_pdf).");
+  }
+
+  function handleUseOcrText() {
+    if (!ocrResult || ocrResult.status !== "ok") {
+      return;
+    }
+    setEditedText(ocrResult.combinedText);
+    setExtractionMethod("marker_surya_local");
+    setStatusMessage(
+      "Selected Marker + Surya OCR text (extractionMethod: marker_surya_local). Verify decimals, powers, Ω, and Hindi labels."
+    );
+  }
+
+  function handleConfirmManualTranscription() {
+    setExtractionMethod("manual_transcription");
+    setStatusMessage(
+      "Confirmed manual transcription (extractionMethod: manual_transcription). Original crop will still be sent to local vision."
+    );
+  }
+
   async function handleSendDraftToReview() {
     if (!draftRecord || !hasToken) {
       return;
@@ -356,6 +470,7 @@ export default function Studio({ onBackToLesson }) {
             figureRef,
             edition: draftRecord.edition,
             modelTag: draftRecord.modelTag,
+            extractionMethod,
             cropHashSha256: draftRecord.cropHashSha256,
             allowedEvidenceRefs: draftRecord.evidenceRefsAllowed,
             cropImageBase64: draftRecord.cropImageBase64,
@@ -379,6 +494,38 @@ export default function Studio({ onBackToLesson }) {
   const unresolvedItems = draftRecord?.draft?.unresolvedItems ?? [];
   const activeDraftPart =
     draftParts.find((part) => part.id === selectedDraftPartId) ?? null;
+  const linkedReview =
+    activeReview && draftRecord && activeReview.draftId === `draft_${draftRecord.draftId}`
+      ? activeReview
+      : null;
+  const judgeExcerpt = buildSafeJudgeExcerpt(
+    draftRecord,
+    isManualCorrection,
+    linkedReview,
+    extractionMethod
+  );
+
+  async function handleOpenReleasedFallback() {
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const packs = await fetchPackList();
+      if (!Array.isArray(packs) || packs.length === 0) {
+        setErrorMessage("No previously released lesson is currently available.");
+        return;
+      }
+      // Prefer a human-reviewed pack when present; otherwise open original_demo honestly.
+      const reviewed = packs.find((item) => !item.isOriginalDemo && item.provenance === "reviewed_pack");
+      const target = reviewed ?? packs[0];
+      onOpenReleasedLesson?.(target.id);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Could not load previously released lesson list."
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
     <main id="main-content" tabIndex={-1} className="study-main studio-main">
@@ -654,6 +801,10 @@ export default function Studio({ onBackToLesson }) {
             </span>
           </div>
 
+          <p className="hint">
+            Active extraction method for this region: <code>{extractionMethod}</code>
+          </p>
+
           <p
             className={
               pageData.textQuality === "text_present"
@@ -666,6 +817,87 @@ export default function Studio({ onBackToLesson }) {
               : pageData.textWarning || "Text extraction needs manual review."}
           </p>
 
+          <div className="studio-inline-row">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy || ocrBusy || isGeneratingDraft || !hasToken}
+              onClick={handleImproveExtraction}
+            >
+              {ocrBusy ? "Running optional OCR..." : "Improve extraction"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={busy || ocrBusy}
+              onClick={handleConfirmManualTranscription}
+            >
+              Confirm manual transcription
+            </button>
+          </div>
+          <p className="hint">
+            Optional Marker + Surya runs locally only if installed in <code>backend/.venv-ocr</code>.
+            When unavailable, confirm manual transcription below — the original crop image is still
+            sent to local vision.
+          </p>
+
+          {ocrResult && (
+            <div className="ocr-compare-grid">
+              <div className="draft-detail-card">
+                <h3 className="subsection-heading">Original native PDF text (<code>native_pdf</code>)</h3>
+                <pre className="review-json" lang="hi">
+                  {pageData.extractedText || "(empty)"}
+                </pre>
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  onClick={handleKeepNativeText}
+                >
+                  Keep native PDF text
+                </button>
+              </div>
+              <div className="draft-detail-card">
+                <h3 className="subsection-heading">
+                  Optional Marker + Surya OCR (<code>{ocrResult.status}</code>)
+                </h3>
+                {ocrResult.status === "ok" ? (
+                  <>
+                    <p className="hint">
+                      {ocrResult.blocks.length} layout block(s) · {ocrResult.elapsedSeconds}s ·
+                      page {ocrResult.pageNumber}
+                    </p>
+                    <pre className="review-json" lang="hi">
+                      {ocrResult.combinedText || "(empty)"}
+                    </pre>
+                    {ocrResult.flags?.length > 0 && (
+                      <ul className="links-list">
+                        {ocrResult.flags.map((flag, idx) => (
+                          <li key={`${flag.code}-${idx}`} className="audio-warning-line">
+                            [{flag.severity}] {flag.message}
+                            {flag.sample ? ` (${flag.sample})` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <p className="hint">{ocrResult.heuristicNote}</p>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={handleUseOcrText}
+                    >
+                      Use OCR text
+                    </button>
+                  </>
+                ) : (
+                  <p className="audio-warning-line">
+                    {ocrResult.message ||
+                      "Marker + Surya OCR is unavailable. Keep native text or confirm manual transcription."}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
           <label htmlFor="studio-text-editor" className="studio-label">
             Editable text before inference
           </label>
@@ -675,13 +907,18 @@ export default function Studio({ onBackToLesson }) {
             className="studio-textarea"
             lang="hi"
             value={editedText}
-            onChange={(event) => setEditedText(event.target.value)}
+            onChange={(event) => {
+              setEditedText(event.target.value);
+              if (extractionMethod === "native_pdf" && event.target.value !== pageData.extractedText) {
+                setExtractionMethod("manual_transcription");
+              }
+            }}
           />
           {isManualCorrection && (
             <button
               type="button"
               className="btn btn-quiet"
-              onClick={() => setEditedText(pageData.extractedText)}
+              onClick={handleKeepNativeText}
             >
               Reset to raw PDF text
             </button>
@@ -693,7 +930,7 @@ export default function Studio({ onBackToLesson }) {
         <section className="card studio-section">
           <div className="studio-top-row">
             <h2 className="section-heading">5. Generate Local AI Draft (Unreviewed)</h2>
-            <span className="provenance-badge">{draftStatusLabel(draftStatus)}</span>
+            <span className="provenance-badge">{draftStatusLabel(draftStatus, draftRecord)}</span>
           </div>
 
           <p className="hint">
@@ -734,29 +971,83 @@ export default function Studio({ onBackToLesson }) {
                   The previous draft below is still available for recovery.
                 </p>
               )}
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy || isGeneratingDraft}
-                onClick={() => handleGenerateDraft(false)}
-              >
-                Retry
-              </button>
+              <div className="studio-inline-row">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busy || isGeneratingDraft}
+                  onClick={() => handleGenerateDraft(false)}
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busy}
+                  onClick={handleOpenReleasedFallback}
+                >
+                  Open previously released lesson
+                </button>
+              </div>
             </div>
           )}
 
           {draftRecord && (
             <div className="studio-draft-view">
               <p className="hint">
-                Model: <code>{draftRecord.modelTag}</code> · Time:{" "}
-                {draftRecord.elapsedSeconds}s · Page {draftRecord.sourcePage} · Edition:{" "}
-                <code>{draftRecord.edition}</code> · Crop SHA-256:{" "}
+                Status: <strong>{draftRecord.cacheHit ? "Previously generated" : "Live generation"}</strong>
+                {draftRecord.generatedAt ? ` (${draftRecord.generatedAt})` : ""} · Model:{" "}
+                <code>{draftRecord.modelTag}</code> ({draftRecord.modelDigestSource ?? "tag_only"}) ·
+                Elapsed: {draftRecord.elapsedSeconds}s · Page {draftRecord.sourcePage} · Edition:{" "}
+                <code>{draftRecord.edition}</code> · Prompt:{" "}
+                <code>{draftRecord.promptVersion ?? "studio-draft-v1"}</code> · Schema:{" "}
+                <code>{draftRecord.schemaVersion ?? "draft-1.0"}</code> · Crop SHA-256:{" "}
                 <code>{draftRecord.cropHashSha256.slice(0, 12)}…</code>
                 {draftRecord.repairAttempted ? " · 1 structure repair used" : ""}
               </p>
               <p className="hint">
                 Allowed evidence refs: {draftRecord.evidenceRefsAllowed.join(", ")}
               </p>
+
+              {judgeExcerpt && (
+                <details className="judge-disclosure">
+                  <summary>Details for judges (safe structured excerpt)</summary>
+                  <div className="judge-grid">
+                    <p>
+                      <strong>Source page & crop:</strong> Page {judgeExcerpt.sourcePage}, box{" "}
+                      <code>{JSON.stringify(judgeExcerpt.cropBoxNormalized)}</code>
+                      {judgeExcerpt.cropPixels
+                        ? ` (${judgeExcerpt.cropPixels[0]}×${judgeExcerpt.cropPixels[1]} px)`
+                        : ""}
+                    </p>
+                    <p>
+                      <strong>Processing time:</strong> {judgeExcerpt.elapsedSeconds}s ·{" "}
+                      <strong>Origin:</strong> {judgeExcerpt.origin} ({judgeExcerpt.originalGeneratedAt})
+                    </p>
+                    <p>
+                      <strong>Counts:</strong> {judgeExcerpt.counts.detectedParts} part(s),{" "}
+                      {judgeExcerpt.counts.proposedConnections} connection(s),{" "}
+                      {judgeExcerpt.counts.unresolvedItems} unresolved,{" "}
+                      {judgeExcerpt.counts.validationIssues} validation issue(s)
+                      {judgeExcerpt.counts.cacheEntriesStored !== null
+                        ? `, ${judgeExcerpt.counts.cacheEntriesStored} cached entry(s)`
+                        : ""}
+                    </p>
+                    <p>
+                      <strong>Teacher changes:</strong> Context edited:{" "}
+                      {judgeExcerpt.teacherChanges.manualContextEdited ? "Yes" : "No"} · Review
+                      edits:{" "}
+                      {judgeExcerpt.teacherChanges.reviewRevision
+                        ? `rev ${judgeExcerpt.teacherChanges.reviewRevision} (${judgeExcerpt.teacherChanges.reviewHistoryEntries} log entries)`
+                        : "Not yet sent to review"}
+                    </p>
+                  </div>
+                  <p className="hint">
+                    Safe structured excerpt (contains no credentials, tokens, doc IDs, filenames, or paths):
+                  </p>
+                  <pre className="review-json">{JSON.stringify(judgeExcerpt, null, 2)}</pre>
+                </details>
+              )}
 
               {draftRecord.status === "unsupported" ? (
                 <p className="audio-warning-line">

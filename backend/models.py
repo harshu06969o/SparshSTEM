@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -176,8 +176,12 @@ class AssetItem(BaseModel):
     path: str = Field(min_length=1)
     altHi: str = Field(min_length=1)
     mediaType: str | None = None
+    byteLength: int | None = None
     sha256: str | None = None
     version: str | None = None
+    clipId: str | None = None
+    sourceType: str | None = None
+    textHash: str | None = None
 
 
 class LessonPack(BaseModel):
@@ -203,6 +207,7 @@ class LessonPack(BaseModel):
     practice: list[PracticeItem] | None = None
     evidence: list[EvidenceItem] | None = None
     assets: list[AssetItem] | None = None
+    audioCoverage: dict[str, Any] | None = None
 
 
 class PackSummary(BaseModel):

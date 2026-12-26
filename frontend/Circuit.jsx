@@ -1,5 +1,5 @@
 // Accessible circuit explorer: semantic HTML list as primary path plus synchronized inline SVG.
-import { ALLOWED_RATES } from "./audio.js";
+import { ALLOWED_RATES, getAudioCoverageSummary } from "./audio.js";
 import {
   SCHEMATIC_VIEW_H,
   SCHEMATIC_VIEW_W,
@@ -320,6 +320,7 @@ export default function Circuit({
     !started || (!model.isClosedLoop && stepIndex === route.length - 1) || loopCompleted;
   const prevDisabled = !started || (!loopCompleted && stepIndex === 0);
   const hasReviewedAudio = Boolean(activeAudioAsset);
+  const audioCoverage = getAudioCoverageSummary(pack);
   const audioAvailable = hasReviewedAudio || audioState.voiceStatus === "ready";
   const isPlayingThisPart =
     audioState.mode === "playing" && audioState.activeClipId === selectedPartId;
@@ -535,6 +536,14 @@ export default function Circuit({
             </div>
 
             <p className="audio-note">{copy.narrationTalkBackNote}</p>
+            {audioCoverage.hasReviewedAudio && !audioCoverage.completeOfflineNarration && (
+              <p className="audio-warning-line">
+                {copy.audioIncompleteNotice(audioCoverage.missingEssentialClipIds.length)}
+              </p>
+            )}
+            {audioCoverage.completeOfflineNarration && (
+              <p className="audio-source-line">{copy.audioCompleteNotice}</p>
+            )}
             <p
               className={
                 audioAvailable ? "audio-source-line" : "audio-warning-line"

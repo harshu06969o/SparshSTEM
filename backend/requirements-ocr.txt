@@ -1,0 +1,22 @@
+# Optional Marker + Surya OCR dependencies (DO NOT install into backend/.venv).
+#
+# Verified 2026-12-26 against Datalab documentation:
+# - Marker repo: https://github.com/datalab-to/marker (PyPI package: marker-pdf, Python 3.10+)
+# - Surya repo:  https://github.com/datalab-to/surya  (PyPI package: surya-ocr, pulled by marker-pdf)
+# - Code license: Apache 2.0 (verify current LICENSE files before redistribution).
+# - Model weight terms: modified OpenRAIL-M / non-commercial restrictions apply above
+#   Datalab's stated funding/revenue threshold; review model cards before commercial use.
+# - Compute & disk estimate:
+#   * Surya OCR weights ~1.3-1.5 GB; full Marker layout+OCR weights ~2-4 GB total.
+#   * Python wheels (including torch/inference runtime) add roughly ~1-3 GB depending on CPU/GPU.
+#   * Runtime memory: ~4-8 GB available system RAM on CPU (via llama.cpp) or ~6-8 GB VRAM on GPU.
+# - Windows note (this machine): C: had only ~6.08 GB free when checked; keep optional venv and
+#   weight caches on D: (142.88 GB free) using TORCH_HOME and HF_HOME BEFORE installing.
+#
+# Install ONLY after explicit approval, in an isolated environment separate from FastAPI:
+#   $env:TORCH_HOME="D:\MarkerCache\torch"
+#   $env:HF_HOME="D:\MarkerCache\hf"
+#   uv venv --seed --python 3.11 D:\SparshSTEM-ocr-venv   # or backend\.venv-ocr if C: has space
+#   <venv>\Scripts\python.exe -m pip install -r backend\requirements-ocr.txt
+
+marker-pdf

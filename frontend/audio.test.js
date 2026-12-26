@@ -5,6 +5,7 @@ import {
   AUDIO_PREFS_KEY,
   createAudioController,
   findReviewedAudioAsset,
+  getAudioCoverageSummary,
   loadAudioPrefs,
 } from "./audio.js";
 
@@ -221,4 +222,34 @@ test("reviewed local audio is used directly when available", () => {
   assert.equal(controller.getState().mode, "paused");
   assert.equal(created[0].paused, true);
   controller.destroy();
+});
+
+test("matches published clipId audio assets and reports incomplete offline narration honestly", () => {
+  const pack = {
+    provenance: "reviewed_pack",
+    assets: [
+      {
+        id: "audio_part_ammeter_1",
+        clipId: "part_ammeter_1",
+        kind: "audio",
+        path: "/api/packs/pack_abc/versions/2/assets/asset_1234",
+        altHi: "एमीटर ऑडियो",
+      },
+    ],
+    audioCoverage: {
+      essentialClipIds: ["overview", "part_ammeter_1"],
+      availableEssentialClipIds: ["part_ammeter_1"],
+      missingEssentialClipIds: ["overview"],
+      completeOfflineNarration: false,
+      sourceSummary: "human_recording",
+    },
+  };
+  const found = findReviewedAudioAsset(pack, "ammeter_1");
+  assert.ok(found);
+  assert.equal(found.id, "audio_part_ammeter_1");
+
+  const cov = getAudioCoverageSummary(pack);
+  assert.equal(cov.hasReviewedAudio, true);
+  assert.equal(cov.completeOfflineNarration, false);
+  assert.deepEqual(cov.missingEssentialClipIds, ["overview"]);
 });

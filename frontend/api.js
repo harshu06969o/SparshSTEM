@@ -78,6 +78,17 @@ export function cropStudioPage(docId, pageNumber, box, token) {
   });
 }
 
+export function runStudioOcr(docId, pageNumber, token) {
+  return requestJson(`/api/studio/documents/${encodeURIComponent(docId)}/ocr`, {
+    method: "POST",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ pageNumber }),
+  });
+}
+
 export function deleteStudioPdf(docId, token) {
   return requestJson(`/api/studio/documents/${encodeURIComponent(docId)}`, {
     method: "DELETE",
@@ -149,6 +160,47 @@ export function publishStudioReview(draftId, payload, token) {
 
 export function revertPublishedPackLatest(packId, payload, token) {
   return requestJson(`/api/studio/packs/${encodeURIComponent(packId)}/revert`, {
+    method: "POST",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function clonePackToDraft(packId, payload, token) {
+  return requestJson(`/api/studio/packs/${encodeURIComponent(packId)}/clone-draft`, {
+    method: "POST",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchAudioTargets(draftId, token) {
+  return requestJson(`/api/studio/audio/targets/${encodeURIComponent(draftId)}`, {
+    headers: bearerHeader(token),
+  });
+}
+
+export function importHumanAudioClip(draftId, clipId, file, actorRole, token) {
+  const formData = new FormData();
+  formData.append("draftId", draftId);
+  formData.append("clipId", clipId);
+  formData.append("actorRole", actorRole);
+  formData.append("file", file);
+  return requestJson("/api/studio/audio/import", {
+    method: "POST",
+    headers: bearerHeader(token),
+    body: formData,
+  });
+}
+
+export function reviewStagedAudioClip(clipRecordId, payload, token) {
+  return requestJson(`/api/studio/audio/clips/${encodeURIComponent(clipRecordId)}/review`, {
     method: "POST",
     headers: {
       ...bearerHeader(token),

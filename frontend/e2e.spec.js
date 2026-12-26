@@ -287,15 +287,25 @@ test("studio draft controls support generate, bypass cache, and failure recovery
         status: reqBody.bypassCache ? "ready_for_review" : "cached",
         provenance: reqBody.bypassCache ? "live_ai_draft" : "previously_generated_draft",
         modelTag: "qwen3-vl:2b",
+        modelDigest: null,
+        modelDigestSource: "tag_only",
         elapsedSeconds: 1.25,
+        generatedAt: "2026-12-26T14:00:00+00:00",
+        language: "hi",
+        promptVersion: "studio-draft-v1",
+        schemaVersion: "draft-1.0",
         repairAttempted: false,
         cropHashSha256: "a".repeat(64),
+        cropBox: reqBody.box,
         sourceDocId: fakeDocId,
         sourcePage: 1,
         edition: "local-upload",
         evidenceRefsAllowed: ["crop:p1", "context:p1"],
         graphErrors: [],
+        cacheKey: "c".repeat(64),
+        cacheHit: !reqBody.bypassCache,
         cacheBypassed: Boolean(reqBody.bypassCache),
+        cacheEntryCount: 1,
         cropImageBase64: tinyPngB64,
         cropWidth: 300,
         cropHeight: 240,
@@ -333,12 +343,19 @@ test("studio draft controls support generate, bypass cache, and failure recovery
   await expect(page.getByRole("button", { name: "Generate draft" })).toBeVisible();
 
   await page.getByRole("button", { name: "Generate draft" }).click();
-  await expect(page.getByText(/Previously generated draft/)).toBeVisible();
+  await expect(page.getByText(/Previously generated · 2026-12-26T14:00:00\+00:00/)).toBeVisible();
   await expect(page.getByText(/Observed:/)).toBeVisible();
   await expect(page.getByText(/Check key symbol visually\./)).toBeVisible();
 
+  // Open judge disclosure and confirm safe structured excerpt hides credentials and doc IDs.
+  await page.getByText("Details for judges (safe structured excerpt)").click();
+  const excerptText = await page.locator(".judge-disclosure pre.review-json").innerText();
+  expect(excerptText).toContain("studio-draft-v1");
+  expect(excerptText).not.toContain("ephemeral-test-token-value-123456");
+  expect(excerptText).not.toContain(fakeDocId);
+
   await page.getByRole("button", { name: "Generate again" }).click();
-  await expect(page.getByText(/Ready for review · Live AI draft/)).toBeVisible();
+  await expect(page.getByText(/Live generation · 2026-12-26T14:00:00\+00:00 · Ready for review/)).toBeVisible();
   expect(draftBodies[0].bypassCache).toBe(false);
   expect(draftBodies[1].bypassCache).toBe(true);
 
@@ -347,6 +364,11 @@ test("studio draft controls support generate, bypass cache, and failure recovery
   await expect(page.getByRole("alert")).toContainText("Simulated local timeout");
   await expect(page.getByText(/previous draft below is still available/i)).toBeVisible();
   await expect(page.getByText(/एक सेल दिखाई दे रहा है।/)).toBeVisible();
+
+  // Explicit recovery opens a previously released lesson with its real provenance badge.
+  await page.getByRole("button", { name: "Open previously released lesson" }).click();
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("सरल विद्युत परिपथ");
+  await expect(page.locator(".provenance-badge")).toContainText("मूल डेमो");
 });
 
 test("human review workspace fixes a faulty link, tracks history, and gates publish", async ({
@@ -767,4 +789,236 @@ test("publishes real cropped draft v1/v2, denies unauthenticated studio access, 
   } finally {
     await learnerContext.close();
   }
+});
+
+test("improve extraction compares native PDF text and optional OCR with heuristic flags", async ({
+  page,
+}) => {
+  const tinyPngB64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=";
+  const fakeDocId = "2".repeat(32);
+
+  await page.route("**/api/studio/documents", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ docId: fakeDocId, pageCount: 1, sizeBytes: 1024, pages: [] }),
+    });
+  });
+  await page.route(`**/api/studio/documents/${fakeDocId}/pages/1`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        docId: fakeDocId,
+        pageNumber: 1,
+        pageCount: 1,
+        widthPx: 600,
+        heightPx: 800,
+        rotation: 0,
+        imageBase64: tinyPngB64,
+        extractedText: "R = 5 और अ\ufffd",
+        textQuality: "possible_garbled",
+        textWarning: "Warning: garbled glyph.",
+      }),
+    });
+  });
+  await page.route(`**/api/studio/documents/${fakeDocId}/ocr`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        status: "ok",
+        extractionMethod: "marker_surya_local",
+        pageNumber: 1,
+        elapsedSeconds: 0.75,
+        blocks: [
+          {
+            id: "b1",
+            blockType: "Text",
+            text: "प्रतिरोध R = 12.5 Ω, शक्ति = 10^2 W",
+            box: [0.1, 0.2, 0.5, 0.1],
+            pageNumber: 1,
+            extractionMethod: "marker_surya_local",
+          },
+        ],
+        combinedText: "प्रतिरोध R = 12.5 Ω, शक्ति = 10^2 W",
+        flags: [
+          {
+            code: "suspicious_exponent",
+            severity: "warning",
+            message: "Possible flattened power/exponent (e.g. 10^-3 or m/s2); check superscript visually.",
+            sample: "10^2",
+          },
+        ],
+        heuristicNote:
+          "These flags are heuristics only — they cannot prove extraction accuracy. Compare every Hindi label, decimal point, power, and unit against the original PDF page.",
+        message: null,
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "शिक्षक स्टूडियो" }).click();
+  await page.getByLabel(/Local presenter token/).fill("ephemeral-test-token-value-123456");
+  await page.getByLabel(/Select approved PDF/).setInputFiles({
+    name: "hindi_page.pdf",
+    mimeType: "application/pdf",
+    buffer: Buffer.from("%PDF-1.4\n%%EOF\n"),
+  });
+  await page.getByRole("button", { name: "Upload PDF" }).click();
+  await expect(page.getByRole("button", { name: "Improve extraction" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Improve extraction" }).click();
+  await expect(page.locator(".ocr-compare-grid")).toContainText("R = 5");
+  await expect(page.locator(".ocr-compare-grid")).toContainText("प्रतिरोध R = 12.5 Ω");
+  await expect(page.locator(".ocr-compare-grid")).toContainText("heuristics only");
+
+  await page.getByRole("button", { name: "Use OCR text" }).click();
+  await expect(page.getByText("Active extraction method for this region: marker_surya_local")).toBeVisible();
+
+  await page.getByRole("button", { name: "Keep native PDF text" }).click();
+  await expect(page.getByText("Active extraction method for this region: native_pdf")).toBeVisible();
+
+  await page.getByRole("button", { name: "Confirm manual transcription" }).click();
+  await expect(page.getByText("Active extraction method for this region: manual_transcription")).toBeVisible();
+});
+
+function buildMinimalWavBuffer() {
+  const sampleCount = 2205;
+  const dataSize = sampleCount * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(22050, 24);
+  buf.writeUInt32LE(44100, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
+test("plays reviewed Hindi WAV clip without browser speech engine and flags incomplete narration", async ({
+  page,
+}) => {
+  const wavBuf = buildMinimalWavBuffer();
+  const samplePackWithAudio = {
+    id: "pack_1111222233334444",
+    schemaVersion: "1.0",
+    version: "2.0.0",
+    titleHi: "समीक्षित ऑडियो पाठ",
+    titleEn: "Reviewed Audio Lesson",
+    source: "Teacher-supplied local PDF · PDF page 1",
+    provenance: "reviewed_pack",
+    overviewHi: "समीक्षित ऑडियो परिचय।",
+    chapter: "कक्षा 10 विज्ञान · अध्याय 11: विद्युत",
+    sourcePage: 1,
+    reviewStatus: "human_reviewed",
+    isOriginalDemo: false,
+    diagram: {
+      id: "diagram_pack_audio_v2",
+      titleHi: "ऑडियो आरेख",
+      altHi: "सेल और बल्ब",
+      layoutMode: "accessible_list_only",
+      parts: [
+        {
+          id: "cell_1",
+          kind: "cell",
+          nameHi: "विद्युत सेल",
+          nameEn: "Electric cell",
+          explanationHi: "विभवांतर बनाता है।",
+          box: [0.1, 0.2, 0.2, 0.2],
+        },
+      ],
+      links: [],
+      traversal: ["cell_1"],
+    },
+    assets: [
+      {
+        id: "audio_part_cell_1",
+        kind: "audio",
+        path: "/api/packs/pack_1111222233334444/versions/2/assets/asset_aabbccddeeff0011",
+        altHi: "समीक्षित हिन्दी ऑडियो",
+        mediaType: "audio/wav",
+        byteLength: wavBuf.length,
+        clipId: "part_cell_1",
+        sourceType: "human_recording",
+      },
+    ],
+    audioCoverage: {
+      essentialClipIds: ["overview", "part_cell_1"],
+      availableEssentialClipIds: ["part_cell_1"],
+      missingEssentialClipIds: ["overview"],
+      completeOfflineNarration: false,
+      sourceSummary: "human_recording",
+    },
+  };
+
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "speechSynthesis", {
+      value: undefined,
+      configurable: true,
+    });
+  });
+  await page.route("**/api/packs", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify([
+        {
+          id: samplePackWithAudio.id,
+          schemaVersion: "1.0",
+          version: "2.0.0",
+          titleHi: samplePackWithAudio.titleHi,
+          titleEn: samplePackWithAudio.titleEn,
+          source: samplePackWithAudio.source,
+          provenance: "reviewed_pack",
+          overviewHi: samplePackWithAudio.overviewHi,
+          partCount: 1,
+          latestVersion: 2,
+          isOriginalDemo: false,
+        },
+      ]),
+    });
+  });
+  await page.route(`**/api/packs/${samplePackWithAudio.id}`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(samplePackWithAudio),
+    });
+  });
+  await page.route(`**/api/packs/${samplePackWithAudio.id}/versions`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify([]),
+    });
+  });
+  await page.route(
+    "**/api/packs/pack_1111222233334444/versions/2/assets/asset_aabbccddeeff0011",
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "audio/wav",
+        body: wavBuf,
+      });
+    }
+  );
+
+  await page.goto(`/?pack=${samplePackWithAudio.id}`);
+  await page.getByRole("button", { name: "पाठ शुरू करें" }).click();
+
+  await expect(page.getByText(/अधूरा ऑफ़लाइन ऑडियो/)).toBeVisible();
+  await expect(page.getByText(/स्रोत: समीक्षित स्थानीय ऑडियो/)).toBeVisible();
+
+  await page.getByRole("switch", { name: /ऐप वाचन/ }).click();
+  await page.getByRole("button", { name: "चलाएँ" }).click();
+  await expect(page.getByText(/अभी चल रहा:.*विद्युत सेल/)).toBeVisible();
 });

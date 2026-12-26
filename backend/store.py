@@ -14,14 +14,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ai import read_png_dimensions
+from ai import normalize_context_text, read_png_dimensions
 from checks import check_review_content, evaluate_simple_loop_eligibility, is_stable_id
 from models import LessonPack, PackSummary
+from speech import (
+    AUDIO_STAGING_SUBDIR,
+    MIME_TO_EXT,
+    SUPPORTED_HINDI_LANGUAGE,
+    compute_audio_coverage,
+    detect_technical_words_and_units,
+    extract_review_audio_targets,
+    hash_spoken_text,
+    validate_audio_bytes,
+)
 
 RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
 DB_PATH = RUNTIME_DIR / "sparshstem.db"
 PUBLISHED_ASSETS_SUBDIR = "published"
+PRIVATE_CACHE_SUBDIR = "draft_cache"
 MAX_PUBLISHED_ASSET_BYTES = 4 * 1024 * 1024
+MAX_DRAFT_CACHE_ENTRIES = 32
+MAX_DRAFT_CACHE_TOTAL_BYTES = 16 * 1024 * 1024
 FAULT_DEMO_ID = "fault_demo_bad_link"
 ALLOWED_ROLES = frozenset({"teacher_reviewer", "content_author", "presenter"})
 
@@ -127,6 +140,56 @@ def init_db(db_path: Path = DB_PATH) -> None:
                     FOREIGN KEY (pack_id, version)
                         REFERENCES published_versions(pack_id, version)
                         ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS draft_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    source_doc_id TEXT NOT NULL,
+                    source_page INTEGER NOT NULL,
+                    edition TEXT NOT NULL,
+                    crop_box_json TEXT NOT NULL,
+                    image_digest TEXT NOT NULL,
+                    normalized_context TEXT NOT NULL,
+                    language TEXT NOT NULL,
+                    model_tag TEXT NOT NULL,
+                    model_digest TEXT,
+                    model_digest_source TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    schema_version TEXT NOT NULL,
+                    generated_at TEXT NOT NULL,
+                    last_accessed_at TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    derived_asset_rel TEXT,
+                    size_bytes INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS audio_clips (
+                    clip_record_id TEXT PRIMARY KEY,
+                    draft_id TEXT NOT NULL,
+                    clip_id TEXT NOT NULL,
+                    section TEXT NOT NULL,
+                    essential INTEGER NOT NULL DEFAULT 1,
+                    text_hash TEXT NOT NULL,
+                    dedup_key TEXT NOT NULL,
+                    text_preview TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT,
+                    speaker TEXT,
+                    language TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    byte_length INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    storage_rel TEXT NOT NULL,
+                    review_status TEXT NOT NULL,
+                    permitted INTEGER NOT NULL DEFAULT 0,
+                    technical_terms_json TEXT NOT NULL,
+                    paid_chars INTEGER NOT NULL DEFAULT 0,
+                    provider_request_id TEXT,
+                    actor_role TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
                 """
             )
@@ -399,6 +462,27 @@ def save_review_revision(
                 """,
                 (next_provenance, next_rev, after_json, now, draft_id),
             )
+            # Invalidate only staged audio clips whose spoken text hash changed.
+            new_targets = extract_review_audio_targets(content)
+            target_hashes = {t["clipId"]: t["textHash"] for t in new_targets}
+            clip_rows = conn.execute(
+                "SELECT clip_record_id, clip_id, text_hash, review_status FROM audio_clips WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchall()
+            for clip_row in clip_rows:
+                expected_hash = target_hashes.get(clip_row["clip_id"])
+                if expected_hash != clip_row["text_hash"] and clip_row["review_status"] != "invalidated":
+                    conn.execute(
+                        """
+                        UPDATE audio_clips
+                        SET review_status = 'invalidated',
+                            permitted = 0,
+                            note = 'Phrase changed in review editor; re-record or re-synthesize required.',
+                            updated_at = ?
+                        WHERE clip_record_id = ?
+                        """,
+                        (now, clip_row["clip_record_id"]),
+                    )
             action = "invalidated" if had_approval else "edited"
             note = summary.strip() or (
                 "Edited previously approved content; approval, audio, and questions invalidated."
@@ -518,6 +602,7 @@ def _build_public_snapshot(
     source: dict[str, Any],
     content: dict[str, Any],
     asset_info: dict[str, Any] | None,
+    published_audio_items: list[dict[str, Any]] | None = None,
 ) -> tuple[LessonPack, list[dict[str, Any]]]:
     """Project strictly public, reviewed educational data into an immutable LessonPack."""
     edition = str(source.get("edition") or "").strip()
@@ -600,7 +685,7 @@ def _build_public_snapshot(
     ]
 
     version_tag = f"{version}.0.0"
-    public_assets: list[dict[str, Any]] | None = None
+    public_assets: list[dict[str, Any]] = []
     manifest: list[dict[str, Any]] = []
     if asset_info is not None:
         asset_id = asset_info["assetId"]
@@ -610,27 +695,72 @@ def _build_public_snapshot(
             if figure_ref
             else f"समीक्षित आरेख (PDF पृष्ठ {source_page or 1})"
         )
-        public_assets = [
+        public_assets.append(
             {
                 "id": asset_id,
                 "kind": "image",
                 "path": asset_path,
                 "altHi": alt_hi,
                 "mediaType": asset_info["mediaType"],
+                "byteLength": asset_info.get("byteLength"),
                 "sha256": asset_info["sha256"],
                 "version": version_tag,
             }
-        ]
+        )
         manifest.append(
             {
                 "assetId": asset_id,
                 "kind": "image",
                 "mediaType": asset_info["mediaType"],
+                "byteLength": asset_info.get("byteLength"),
                 "sha256": asset_info["sha256"],
                 "path": asset_path,
                 "version": version_tag,
             }
         )
+
+    available_hashes: dict[str, str] = {}
+    audio_sources: list[str] = []
+    for audio in published_audio_items or []:
+        asset_id = audio["assetId"]
+        asset_path = f"/api/packs/{pack_id}/versions/{version}/assets/{asset_id}"
+        public_assets.append(
+            {
+                "id": f"audio_{audio['clipId']}",
+                "kind": "audio",
+                "path": asset_path,
+                "altHi": f"समीक्षित हिन्दी ऑडियो ({audio['clipId']} · {audio['sourceType']})",
+                "mediaType": audio["mediaType"],
+                "byteLength": audio["byteLength"],
+                "sha256": audio["sha256"],
+                "version": version_tag,
+                "clipId": audio["clipId"],
+                "sourceType": audio["sourceType"],
+                "textHash": audio["textHash"],
+            }
+        )
+        manifest.append(
+            {
+                "assetId": asset_id,
+                "clipId": audio["clipId"],
+                "kind": "audio",
+                "mediaType": audio["mediaType"],
+                "byteLength": audio["byteLength"],
+                "sha256": audio["sha256"],
+                "path": asset_path,
+                "version": version_tag,
+                "sourceType": audio["sourceType"],
+            }
+        )
+        available_hashes[audio["clipId"]] = audio["textHash"]
+        audio_sources.append(audio["sourceType"])
+
+    targets = extract_review_audio_targets(content, pack_version=version_tag)
+    audio_coverage = (
+        compute_audio_coverage(targets, available_hashes, audio_sources)
+        if published_audio_items
+        else None
+    )
 
     title_hi = (
         f"समीक्षित विद्युत आरेख (चित्र {figure_ref})"
@@ -681,10 +811,52 @@ def _build_public_snapshot(
             "equation": None,
             "practice": None,
             "evidence": evidence,
-            "assets": public_assets,
+            "assets": public_assets or None,
+            "audioCoverage": audio_coverage,
         }
     )
     return pack, manifest
+
+
+def _stage_published_audio_clip(
+    clip_row: sqlite3.Row,
+    runtime_dir: Path,
+) -> tuple[dict[str, Any], Path]:
+    allowed_root = (runtime_dir / AUDIO_STAGING_SUBDIR).resolve()
+    src_path = (runtime_dir / str(clip_row["storage_rel"])).resolve()
+    if allowed_root not in src_path.parents or not src_path.is_file():
+        raise PublishBlockedError(
+            f"Staged audio file missing for clip '{clip_row['clip_id']}'.",
+            validation={"issues": [], "blockingCount": 1, "canPublish": False},
+        )
+    data = src_path.read_bytes()
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != clip_row["sha256"]:
+        raise PublishBlockedError(
+            f"Integrity mismatch for staged audio clip '{clip_row['clip_id']}'.",
+            validation={"issues": [], "blockingCount": 1, "canPublish": False},
+        )
+    ext = MIME_TO_EXT.get(str(clip_row["media_type"]), ".wav")
+    asset_id = f"asset_{secrets.token_hex(8)}"
+    published_dir = runtime_dir / PUBLISHED_ASSETS_SUBDIR
+    published_dir.mkdir(parents=True, exist_ok=True)
+    target_path = published_dir / f"{asset_id}{ext}"
+    temp_path = published_dir / f".{asset_id}.tmp"
+    temp_path.write_bytes(data)
+    os.replace(temp_path, target_path)
+    return (
+        {
+            "assetId": asset_id,
+            "clipId": str(clip_row["clip_id"]),
+            "mediaType": str(clip_row["media_type"]),
+            "byteLength": len(data),
+            "sha256": actual_sha,
+            "storageRel": f"{PUBLISHED_ASSETS_SUBDIR}/{asset_id}{ext}",
+            "sourceType": str(clip_row["source_type"]),
+            "textHash": str(clip_row["text_hash"]),
+        },
+        target_path,
+    )
 
 
 def publish_review(
@@ -711,7 +883,7 @@ def publish_review(
         "confirmedExplanations",
     )
     missing_checks = [key for key in required_keys if not checklist.get(key)]
-    staged_asset_path: Path | None = None
+    staged_files: list[Path] = []
 
     with closing(_connect(db_path)) as conn:
         conn.execute("BEGIN IMMEDIATE;")
@@ -746,11 +918,20 @@ def publish_review(
                     validation=validation,
                 )
 
-            # Reuse the opaque pack ID across versions so learner URLs stay stable across v1/v2.
-            existing_pack = conn.execute(
-                "SELECT pack_id, latest_version FROM published_packs WHERE draft_id = ?",
-                (draft_id,),
-            ).fetchone()
+            # Reuse opaque pack ID for repeated publishes OR drafts cloned from an existing pack.
+            linked_pack_id = source.get("linkedPackId")
+            existing_pack = None
+            if isinstance(linked_pack_id, str) and is_stable_id(linked_pack_id):
+                existing_pack = conn.execute(
+                    "SELECT pack_id, latest_version FROM published_packs WHERE pack_id = ?",
+                    (linked_pack_id,),
+                ).fetchone()
+            if existing_pack is None:
+                existing_pack = conn.execute(
+                    "SELECT pack_id, latest_version FROM published_packs WHERE draft_id = ?",
+                    (draft_id,),
+                ).fetchone()
+
             if existing_pack is None:
                 pack_id = f"pack_{secrets.token_hex(8)}"
                 next_version = 1
@@ -766,7 +947,32 @@ def publish_review(
             if allow_display_artwork:
                 staged = _stage_display_artwork(source, runtime_dir=runtime_dir)
                 if staged is not None:
-                    asset_info, staged_asset_path = staged
+                    asset_info, art_path = staged
+                    staged_files.append(art_path)
+
+            # Include only approved, permitted, hash-matching staged audio clips.
+            targets = extract_review_audio_targets(content, pack_version=f"{next_version}.0.0")
+            target_hash_map = {t["clipId"]: t["textHash"] for t in targets}
+            audio_rows = conn.execute(
+                """
+                SELECT * FROM audio_clips
+                WHERE draft_id = ? AND review_status = 'approved' AND permitted = 1
+                ORDER BY updated_at DESC, clip_record_id DESC
+                """,
+                (draft_id,),
+            ).fetchall()
+            published_audio: list[dict[str, Any]] = []
+            seen_clip_ids: set[str] = set()
+            for audio_row in audio_rows:
+                cid = str(audio_row["clip_id"])
+                if cid in seen_clip_ids:
+                    continue
+                if target_hash_map.get(cid) != audio_row["text_hash"]:
+                    continue
+                audio_meta, audio_path = _stage_published_audio_clip(audio_row, runtime_dir)
+                staged_files.append(audio_path)
+                published_audio.append(audio_meta)
+                seen_clip_ids.add(cid)
 
             try:
                 snapshot_pack, manifest = _build_public_snapshot(
@@ -775,6 +981,7 @@ def publish_review(
                     source=source,
                     content=content,
                     asset_info=asset_info,
+                    published_audio_items=published_audio,
                 )
             except Exception as exc:
                 raise PublishBlockedError(
@@ -797,10 +1004,10 @@ def publish_review(
                 conn.execute(
                     """
                     UPDATE published_packs
-                    SET latest_version = ?, updated_at = ?
+                    SET draft_id = ?, latest_version = ?, updated_at = ?
                     WHERE pack_id = ?
                     """,
-                    (next_version, now, pack_id),
+                    (draft_id, next_version, now, pack_id),
                 )
 
             conn.execute(
@@ -835,6 +1042,22 @@ def publish_review(
                         asset_info["storageRel"],
                     ),
                 )
+            for audio_meta in published_audio:
+                conn.execute(
+                    """
+                    INSERT INTO published_assets (
+                        pack_id, version, asset_id, media_type, sha256, storage_rel
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pack_id,
+                        next_version,
+                        audio_meta["assetId"],
+                        audio_meta["mediaType"],
+                        audio_meta["sha256"],
+                        audio_meta["storageRel"],
+                    ),
+                )
 
             next_rev = current_rev + 1
             approval = {
@@ -845,6 +1068,7 @@ def publish_review(
                 "publishedVersion": next_version,
                 "checklist": {key: True for key in required_keys},
                 "allowDisplayArtwork": bool(asset_info is not None),
+                "publishedAudioClips": len(published_audio),
                 "note": note.strip(),
                 "ruleNote": "A rule pass cannot establish visual truth; approved by human comparison.",
             }
@@ -878,7 +1102,7 @@ def publish_review(
                     row["content_json"],
                     row["content_json"],
                     note.strip()
-                    or f"Published immutable reviewed pack {pack_id} v{next_version}.",
+                    or f"Published immutable reviewed pack {pack_id} v{next_version} ({len(published_audio)} audio clip(s)).",
                 ),
             )
             updated = conn.execute(
@@ -890,8 +1114,8 @@ def publish_review(
             return detail
         except Exception:
             conn.rollback()
-            if staged_asset_path is not None:
-                staged_asset_path.unlink(missing_ok=True)
+            for staged_path in staged_files:
+                staged_path.unlink(missing_ok=True)
             raise
 
 
@@ -1113,6 +1337,248 @@ def get_published_asset_bytes(
     return data, str(row["media_type"])
 
 
+def build_draft_cache_key(
+    image_digest: str,
+    normalized_context: str,
+    edition: str,
+    source_page: int,
+    crop_box: list[float],
+    language: str,
+    model_tag: str,
+    model_digest: str | None,
+    prompt_version: str,
+    schema_version: str,
+) -> str:
+    """Derive a collision-safe SHA-256 key across every generation input and version."""
+    canonical = {
+        "imageDigest": image_digest.strip(),
+        "normalizedContext": normalize_context_text(normalized_context),
+        "edition": edition.strip(),
+        "sourcePage": int(source_page),
+        "cropBox": [round(float(v), 4) for v in crop_box],
+        "language": language.strip().lower(),
+        "modelTag": model_tag.strip(),
+        "modelDigest": model_digest.strip() if isinstance(model_digest, str) and model_digest.strip() else "tag_only",
+        "promptVersion": prompt_version.strip(),
+        "schemaVersion": schema_version.strip(),
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _unlink_private_cache_rel(runtime_dir: Path, rel_path: str | None) -> None:
+    if not rel_path:
+        return
+    allowed_root = (runtime_dir / PRIVATE_CACHE_SUBDIR).resolve()
+    candidate = (runtime_dir / rel_path).resolve()
+    if allowed_root in candidate.parents:
+        candidate.unlink(missing_ok=True)
+
+
+def get_cached_draft(
+    cache_key: str,
+    runtime_dir: Path = RUNTIME_DIR,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any] | None:
+    """Look up an unmodified cached draft by composite key without touching teacher edits."""
+    init_db(db_path)
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = conn.execute(
+                "SELECT record_json, generated_at FROM draft_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            conn.execute(
+                "UPDATE draft_cache SET last_accessed_at = ? WHERE cache_key = ?",
+                (now, cache_key),
+            )
+            count = int(conn.execute("SELECT COUNT(*) FROM draft_cache").fetchone()[0])
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    record = json.loads(row["record_json"])
+    record["generatedAt"] = row["generated_at"]
+    record["cacheHit"] = True
+    record["cacheBypassed"] = False
+    record["provenance"] = "previously_generated_draft"
+    record["status"] = "unsupported" if record.get("status") == "unsupported" else "cached"
+    record["cacheEntryCount"] = count
+    return record
+
+
+def put_cached_draft(
+    cache_key: str,
+    record: dict[str, Any],
+    crop_png_bytes: bytes,
+    normalized_context: str,
+    runtime_dir: Path = RUNTIME_DIR,
+    db_path: Path = DB_PATH,
+    max_entries: int = MAX_DRAFT_CACHE_ENTRIES,
+    max_total_bytes: int = MAX_DRAFT_CACHE_TOTAL_BYTES,
+) -> int:
+    """Persist an AI draft separately from teacher edits and evict oldest rows past caps."""
+    init_db(db_path)
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    cache_dir = runtime_dir / PRIVATE_CACHE_SUBDIR
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    rel_path = f"{PRIVATE_CACHE_SUBDIR}/{cache_key[:24]}.png"
+    target_path = cache_dir / f"{cache_key[:24]}.png"
+    temp_path = cache_dir / f".{cache_key[:24]}.tmp"
+    temp_path.write_bytes(crop_png_bytes)
+    os.replace(temp_path, target_path)
+
+    stored_record = {**record, "cacheKey": cache_key, "cacheHit": False}
+    record_json = json.dumps(stored_record, ensure_ascii=False)
+    size_bytes = len(record_json.encode("utf-8")) + len(crop_png_bytes)
+    evicted_rels: list[str | None] = []
+
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO draft_cache (
+                    cache_key, source_doc_id, source_page, edition, crop_box_json,
+                    image_digest, normalized_context, language, model_tag, model_digest,
+                    model_digest_source, prompt_version, schema_version, generated_at,
+                    last_accessed_at, record_json, derived_asset_rel, size_bytes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cache_key,
+                    str(record["sourceDocId"]),
+                    int(record["sourcePage"]),
+                    str(record["edition"]),
+                    json.dumps(record.get("cropBox", [])),
+                    str(record["cropHashSha256"]),
+                    normalized_context,
+                    str(record.get("language", "hi")),
+                    str(record["modelTag"]),
+                    record.get("modelDigest"),
+                    str(record.get("modelDigestSource", "tag_only")),
+                    str(record.get("promptVersion", "")),
+                    str(record.get("schemaVersion", "")),
+                    str(record["generatedAt"]),
+                    now,
+                    record_json,
+                    rel_path,
+                    size_bytes,
+                ),
+            )
+
+            # Evict least-recently-used rows until both entry count and byte budget fit caps.
+            rows = conn.execute(
+                """
+                SELECT cache_key, derived_asset_rel, size_bytes
+                FROM draft_cache
+                ORDER BY last_accessed_at DESC, rowid DESC
+                """
+            ).fetchall()
+            kept_bytes = 0
+            for index, row in enumerate(rows):
+                entry_size = int(row["size_bytes"])
+                if index >= max_entries or (index > 0 and kept_bytes + entry_size > max_total_bytes):
+                    conn.execute("DELETE FROM draft_cache WHERE cache_key = ?", (row["cache_key"],))
+                    if row["derived_asset_rel"] != rel_path:
+                        evicted_rels.append(row["derived_asset_rel"])
+                else:
+                    kept_bytes += entry_size
+
+            entry_count = int(conn.execute("SELECT COUNT(*) FROM draft_cache").fetchone()[0])
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            _unlink_private_cache_rel(runtime_dir, rel_path)
+            raise
+
+    for stale_rel in evicted_rels:
+        _unlink_private_cache_rel(runtime_dir, stale_rel)
+    return entry_count
+
+
+def delete_cached_drafts_for_document(
+    source_doc_id: str,
+    runtime_dir: Path = RUNTIME_DIR,
+    db_path: Path = DB_PATH,
+) -> dict[str, int]:
+    """Delete cached drafts, derived cache PNGs, and unpublished raw crops for a deleted PDF."""
+    if not db_path.exists():
+        return {"removedCachedDrafts": 0, "scrubbedUnpublishedCrops": 0}
+    init_db(db_path)
+    rels_to_unlink: list[str | None] = []
+    scrubbed_count = 0
+
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cache_rows = conn.execute(
+                "SELECT derived_asset_rel FROM draft_cache WHERE source_doc_id = ?",
+                (source_doc_id,),
+            ).fetchall()
+            rels_to_unlink = [r["derived_asset_rel"] for r in cache_rows]
+            conn.execute("DELETE FROM draft_cache WHERE source_doc_id = ?", (source_doc_id,))
+
+            # Keep teacher text/history auditable, while stripping private raw crops from drafts not yet published.
+            review_rows = conn.execute(
+                "SELECT draft_id, status, source_json FROM review_drafts"
+            ).fetchall()
+            for r in review_rows:
+                if r["status"] == "published":
+                    continue
+                source = json.loads(r["source_json"])
+                if source.get("sourceDocId") == source_doc_id and "cropImageBase64" in source:
+                    source.pop("cropImageBase64", None)
+                    source["sourceDeleted"] = True
+                    conn.execute(
+                        "UPDATE review_drafts SET source_json = ? WHERE draft_id = ?",
+                        (json.dumps(source, ensure_ascii=False), r["draft_id"]),
+                    )
+                    scrubbed_count += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    for rel in rels_to_unlink:
+        _unlink_private_cache_rel(runtime_dir, rel)
+    return {
+        "removedCachedDrafts": len(rels_to_unlink),
+        "scrubbedUnpublishedCrops": scrubbed_count,
+    }
+
+
+def prune_orphaned_draft_cache(
+    runtime_dir: Path = RUNTIME_DIR,
+    db_path: Path = DB_PATH,
+) -> int:
+    """Remove cached drafts whose temporary source PDF has already expired or been deleted."""
+    if not db_path.exists():
+        return 0
+    with closing(_connect(db_path)) as conn:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'draft_cache'"
+        ).fetchone()
+        if table_exists is None:
+            return 0
+        doc_ids = [
+            str(row["source_doc_id"])
+            for row in conn.execute("SELECT DISTINCT source_doc_id FROM draft_cache").fetchall()
+        ]
+    removed = 0
+    for doc_id in doc_ids:
+        if not (runtime_dir / f"{doc_id}.pdf").exists():
+            result = delete_cached_drafts_for_document(doc_id, runtime_dir=runtime_dir, db_path=db_path)
+            removed += result["removedCachedDrafts"]
+    return removed
+
+
 def seed_fault_demo_draft(db_path: Path = DB_PATH) -> dict[str, Any]:
     """Seed a synthetic fault-demonstration draft with one deliberate incorrect link."""
     source_meta = {
@@ -1215,5 +1681,334 @@ def seed_fault_demo_draft(db_path: Path = DB_PATH) -> dict[str, Any]:
         content=content,
         actor_role="content_author",
         summary="Seeded synthetic fault-demo fixture with deliberate incorrect link (wire_2).",
+        db_path=db_path,
+    )
+
+
+def _audio_clip_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "clipRecordId": row["clip_record_id"],
+        "draftId": row["draft_id"],
+        "clipId": row["clip_id"],
+        "section": row["section"],
+        "essential": bool(row["essential"]),
+        "textHash": row["text_hash"],
+        "dedupKey": row["dedup_key"],
+        "textPreview": row["text_preview"],
+        "sourceType": row["source_type"],
+        "provider": row["provider"],
+        "model": row["model"],
+        "speaker": row["speaker"],
+        "language": row["language"],
+        "mediaType": row["media_type"],
+        "byteLength": int(row["byte_length"]),
+        "sha256": row["sha256"],
+        "reviewStatus": row["review_status"],
+        "permitted": bool(row["permitted"]),
+        "technicalTerms": json.loads(row["technical_terms_json"]),
+        "paidChars": int(row["paid_chars"]),
+        "providerRequestId": row["provider_request_id"],
+        "actorRole": row["actor_role"],
+        "note": row["note"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def stage_audio_clip(
+    draft_id: str,
+    clip_id: str,
+    section: str,
+    essential: bool,
+    spoken_text: str,
+    dedup_key: str,
+    audio_bytes: bytes,
+    mime_type: str,
+    source_type: str,
+    provider: str = "none",
+    model: str | None = None,
+    speaker: str | None = None,
+    language: str = SUPPORTED_HINDI_LANGUAGE,
+    paid_chars: int = 0,
+    provider_request_id: str | None = None,
+    actor_role: str = "content_author",
+    note: str = "",
+    runtime_dir: Path = RUNTIME_DIR,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Validate and save a human or synthesized audio clip in private staging as pending_review."""
+    if not is_stable_id(draft_id) or not is_stable_id(clip_id):
+        raise ValueError("draft_id and clip_id must be language-independent ASCII IDs.")
+    norm_mime, ext = validate_audio_bytes(audio_bytes, mime_type)
+    init_db(db_path)
+    role = _normalize_role(actor_role)
+    now = _utc_now_iso()
+    clip_record_id = f"stg_{secrets.token_hex(8)}"
+    sha256 = hashlib.sha256(audio_bytes).hexdigest()
+    text_hash = hash_spoken_text(spoken_text)
+    terms = detect_technical_words_and_units(spoken_text)
+
+    staging_dir = runtime_dir / AUDIO_STAGING_SUBDIR
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    storage_rel = f"{AUDIO_STAGING_SUBDIR}/{clip_record_id}{ext}"
+    target_path = staging_dir / f"{clip_record_id}{ext}"
+    temp_path = staging_dir / f".{clip_record_id}.tmp"
+    temp_path.write_bytes(audio_bytes)
+    os.replace(temp_path, target_path)
+
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            draft_exists = conn.execute(
+                "SELECT 1 FROM review_drafts WHERE draft_id = ?", (draft_id,)
+            ).fetchone()
+            if draft_exists is None:
+                raise ReviewNotFoundError(f"Review draft '{draft_id}' not found.")
+
+            conn.execute(
+                """
+                INSERT INTO audio_clips (
+                    clip_record_id, draft_id, clip_id, section, essential,
+                    text_hash, dedup_key, text_preview, source_type, provider,
+                    model, speaker, language, media_type, byte_length, sha256,
+                    storage_rel, review_status, permitted, technical_terms_json,
+                    paid_chars, provider_request_id, actor_role, note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', 0, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clip_record_id,
+                    draft_id,
+                    clip_id,
+                    section,
+                    1 if essential else 0,
+                    text_hash,
+                    dedup_key,
+                    spoken_text[:400],
+                    source_type,
+                    provider,
+                    model,
+                    speaker,
+                    language,
+                    norm_mime,
+                    len(audio_bytes),
+                    sha256,
+                    storage_rel,
+                    json.dumps(terms, ensure_ascii=False),
+                    int(paid_chars),
+                    provider_request_id,
+                    role,
+                    note.strip(),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM audio_clips WHERE clip_record_id = ?",
+                (clip_record_id,),
+            ).fetchone()
+            conn.commit()
+            return _audio_clip_row_to_dict(row)
+        except Exception:
+            conn.rollback()
+            target_path.unlink(missing_ok=True)
+            raise
+
+
+def list_audio_clips_for_draft(draft_id: str, db_path: Path = DB_PATH) -> list[dict[str, Any]]:
+    if not is_stable_id(draft_id):
+        raise ReviewNotFoundError("Invalid draft ID.")
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM audio_clips
+            WHERE draft_id = ?
+            ORDER BY updated_at DESC, clip_record_id DESC
+            """,
+            (draft_id,),
+        ).fetchall()
+    return [_audio_clip_row_to_dict(row) for row in rows]
+
+
+def find_audio_clip_by_dedup_key(dedup_key: str, db_path: Path = DB_PATH) -> dict[str, Any] | None:
+    if not dedup_key:
+        return None
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM audio_clips
+            WHERE dedup_key = ? AND review_status != 'invalidated' AND review_status != 'rejected'
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (dedup_key,),
+        ).fetchone()
+    return _audio_clip_row_to_dict(row) if row is not None else None
+
+
+def get_existing_audio_dedup_keys(draft_id: str | None = None, db_path: Path = DB_PATH) -> set[str]:
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        if draft_id:
+            rows = conn.execute(
+                """
+                SELECT dedup_key FROM audio_clips
+                WHERE draft_id = ? AND review_status NOT IN ('invalidated', 'rejected')
+                """,
+                (draft_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT dedup_key FROM audio_clips WHERE review_status NOT IN ('invalidated', 'rejected')"
+            ).fetchall()
+    return {str(r["dedup_key"]) for r in rows}
+
+
+def review_staged_audio_clip(
+    clip_record_id: str,
+    decision: str,
+    permitted: bool,
+    actor_role: str = "teacher_reviewer",
+    note: str = "",
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Approve or reject a staged audio clip after human pronunciation and unit QA."""
+    if decision not in ("approved", "rejected"):
+        raise ValueError("Decision must be 'approved' or 'rejected'.")
+    init_db(db_path)
+    role = _normalize_role(actor_role)
+    now = _utc_now_iso()
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = conn.execute(
+                "SELECT * FROM audio_clips WHERE clip_record_id = ?",
+                (clip_record_id,),
+            ).fetchone()
+            if row is None:
+                raise PackNotFoundError(f"Staged audio clip '{clip_record_id}' not found.")
+            if row["review_status"] == "invalidated" and decision == "approved":
+                raise PublishBlockedError(
+                    "Cannot approve an invalidated clip whose text changed. Re-record or re-synthesize first.",
+                    validation={"issues": [], "blockingCount": 1, "canPublish": False},
+                )
+            safe_permitted = 1 if (decision == "approved" and permitted) else 0
+            conn.execute(
+                """
+                UPDATE audio_clips
+                SET review_status = ?, permitted = ?, actor_role = ?, note = ?, updated_at = ?
+                WHERE clip_record_id = ?
+                """,
+                (decision, safe_permitted, role, note.strip(), now, clip_record_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM audio_clips WHERE clip_record_id = ?",
+                (clip_record_id,),
+            ).fetchone()
+            conn.commit()
+            return _audio_clip_row_to_dict(updated)
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def get_staged_audio_bytes(
+    clip_record_id: str,
+    runtime_dir: Path = RUNTIME_DIR,
+    db_path: Path = DB_PATH,
+) -> tuple[bytes, str]:
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT media_type, sha256, storage_rel FROM audio_clips WHERE clip_record_id = ?",
+            (clip_record_id,),
+        ).fetchone()
+    if row is None:
+        raise PackNotFoundError("Staged audio clip not found.")
+    allowed_root = (runtime_dir / AUDIO_STAGING_SUBDIR).resolve()
+    candidate = (runtime_dir / str(row["storage_rel"])).resolve()
+    if allowed_root not in candidate.parents or not candidate.is_file():
+        raise PackNotFoundError("Staged audio file missing.")
+    data = candidate.read_bytes()
+    if hashlib.sha256(data).hexdigest() != row["sha256"]:
+        raise PackNotFoundError("Staged audio integrity check failed.")
+    return data, str(row["media_type"])
+
+
+def clone_published_pack_to_draft(
+    pack_id: str,
+    source_version: int | None = None,
+    actor_role: str = "teacher_reviewer",
+    runtime_dir: Path = RUNTIME_DIR,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Clone an immutable published version into a fresh draft so audio can be added without mutating vN."""
+    pack = get_published_pack(pack_id, version=source_version, db_path=db_path)
+    actual_ver = source_version
+    if actual_ver is None:
+        versions = list_published_pack_versions(pack_id, db_path=db_path)
+        latest = next((v for v in versions if v["isLatest"]), versions[0])
+        actual_ver = int(latest["version"])
+
+    clone_id = f"clone_{secrets.token_hex(6)}"
+    source_meta: dict[str, Any] = {
+        "sourceDocId": f"cloned_{pack_id}_v{actual_ver}",
+        "sourcePage": pack.sourcePage or 1,
+        "printedPage": pack.printedPage or "",
+        "figureRef": pack.figureRef or "",
+        "edition": f"cloned-from-v{actual_ver}",
+        "linkedPackId": pack_id,
+        "clonedFromVersion": actual_ver,
+        "allowedEvidenceRefs": [f"clone:{pack_id}:v{actual_ver}"],
+    }
+
+    # Carry forward previously permitted display artwork only (never raw unapproved images).
+    img_asset = next((a for a in (pack.assets or []) if a.kind == "image"), None)
+    if img_asset is not None:
+        try:
+            img_bytes, _mime = get_published_asset_bytes(
+                pack_id, actual_ver, img_asset.id, runtime_dir=runtime_dir, db_path=db_path
+            )
+            source_meta["cropImageBase64"] = base64.b64encode(img_bytes).decode("ascii")
+        except PackNotFoundError:
+            pass
+
+    content = {
+        "diagramStatus": "circuit_detected",
+        "overviewHi": pack.overviewHi,
+        "parts": [
+            {
+                "id": p.id,
+                "nameHi": p.nameHi,
+                "nameEn": p.nameEn,
+                "kind": p.kind,
+                "observedAppearance": f"Cloned from reviewed {pack_id} v{actual_ver}.",
+                "inferredPurposeHi": p.explanationHi,
+                "box": list(p.box),
+                "evidenceRefs": [f"clone:{pack_id}:v{actual_ver}"],
+            }
+            for p in pack.diagram.parts
+        ],
+        "connections": [
+            {
+                "id": link.id,
+                "fromId": link.fromId,
+                "toId": link.toId,
+                "descriptionHi": link.labelHi,
+                "certainty": "observed",
+                "evidenceRefs": [f"clone:{pack_id}:v{actual_ver}"],
+            }
+            for link in pack.diagram.links
+        ],
+        "unresolvedItems": [],
+    }
+    return create_review_draft(
+        draft_id=clone_id,
+        provenance="previously_generated_draft",
+        source_meta=source_meta,
+        content=content,
+        actor_role=actor_role,
+        summary=f"Cloned immutable pack {pack_id} v{actual_ver} into new draft for audio/review updates.",
         db_path=db_path,
     )

@@ -1,9 +1,13 @@
 // Human review workspace for editing drafts, resolving issues, revision locking, and gated publish.
 import { useState } from "react";
 import {
+  clonePackToDraft,
+  fetchAudioTargets,
   fetchStudioReview,
+  importHumanAudioClip,
   publishStudioReview,
   revertPublishedPackLatest,
+  reviewStagedAudioClip,
   saveStudioReview,
 } from "./api.js";
 
@@ -38,6 +42,7 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
   const [allowDisplayArtwork, setAllowDisplayArtwork] = useState(false);
   const [publishNote, setPublishNote] = useState("");
   const [newUnresolved, setNewUnresolved] = useState("");
+  const [audioData, setAudioData] = useState(null);
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
@@ -272,6 +277,83 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
     }
   }
 
+  async function handleLoadAudioTargets() {
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const data = await fetchAudioTargets(review.draftId, token.trim());
+      setAudioData(data);
+      setStatusMessage(
+        `Loaded ${data.targets.length} audio clip target(s) and ${data.stagedClips.length} staged clip(s).`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not load audio targets.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleImportClip(clipId, file) {
+    if (!file) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      await importHumanAudioClip(review.draftId, clipId, file, actorRole, token.trim());
+      const data = await fetchAudioTargets(review.draftId, token.trim());
+      setAudioData(data);
+      setStatusMessage(`Imported human recording for '${clipId}' (pending pronunciation review).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not import recording.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReviewAudioClip(clipRecordId, decision, permitted) {
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      await reviewStagedAudioClip(
+        clipRecordId,
+        { decision, permitted, actorRole, note: `Pronunciation QA: ${decision}` },
+        token.trim()
+      );
+      const data = await fetchAudioTargets(review.draftId, token.trim());
+      setAudioData(data);
+      setStatusMessage(`Marked clip ${clipRecordId} as ${decision}.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not review clip.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClonePublishedToDraft(sourceVersion) {
+    if (!review.publication?.packId) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const cloned = await clonePackToDraft(
+        review.publication.packId,
+        { sourceVersion, actorRole },
+        token.trim()
+      );
+      setAudioData(null);
+      applyServerReview(
+        cloned,
+        `Cloned ${review.publication.packId} v${sourceVersion} into draft ${cloned.draftId}. Existing versions stay immutable.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not clone published version.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <section className="card studio-section review-workspace">
       <div className="studio-top-row">
@@ -332,7 +414,84 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
             {parts.map((part) => {
               const [x, y, w, h] = Array.isArray(part.box) ? part.box : [0, 0, 0.1, 0.1];
               const isSelected = part.id === selectedPartId;
-              return (
+              async function handleLoadAudioTargets() {
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const data = await fetchAudioTargets(review.draftId, token.trim());
+      setAudioData(data);
+      setStatusMessage(
+        `Loaded ${data.targets.length} audio clip target(s) and ${data.stagedClips.length} staged clip(s).`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not load audio targets.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleImportClip(clipId, file) {
+    if (!file) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      await importHumanAudioClip(review.draftId, clipId, file, actorRole, token.trim());
+      const data = await fetchAudioTargets(review.draftId, token.trim());
+      setAudioData(data);
+      setStatusMessage(`Imported human recording for '${clipId}' (pending pronunciation review).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not import recording.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReviewAudioClip(clipRecordId, decision, permitted) {
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      await reviewStagedAudioClip(
+        clipRecordId,
+        { decision, permitted, actorRole, note: `Pronunciation QA: ${decision}` },
+        token.trim()
+      );
+      const data = await fetchAudioTargets(review.draftId, token.trim());
+      setAudioData(data);
+      setStatusMessage(`Marked clip ${clipRecordId} as ${decision}.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not review clip.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClonePublishedToDraft(sourceVersion) {
+    if (!review.publication?.packId) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const cloned = await clonePackToDraft(
+        review.publication.packId,
+        { sourceVersion, actorRole },
+        token.trim()
+      );
+      setAudioData(null);
+      applyServerReview(
+        cloned,
+        `Cloned ${review.publication.packId} v${sourceVersion} into draft ${cloned.draftId}. Existing versions stay immutable.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not clone published version.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
                 <button
                   key={part.id}
                   type="button"
@@ -417,7 +576,84 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
 
           {parts.map((part, idx) => {
             const isSelected = part.id === selectedPartId;
-            return (
+            async function handleLoadAudioTargets() {
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const data = await fetchAudioTargets(review.draftId, token.trim());
+      setAudioData(data);
+      setStatusMessage(
+        `Loaded ${data.targets.length} audio clip target(s) and ${data.stagedClips.length} staged clip(s).`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not load audio targets.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleImportClip(clipId, file) {
+    if (!file) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      await importHumanAudioClip(review.draftId, clipId, file, actorRole, token.trim());
+      const data = await fetchAudioTargets(review.draftId, token.trim());
+      setAudioData(data);
+      setStatusMessage(`Imported human recording for '${clipId}' (pending pronunciation review).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not import recording.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReviewAudioClip(clipRecordId, decision, permitted) {
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      await reviewStagedAudioClip(
+        clipRecordId,
+        { decision, permitted, actorRole, note: `Pronunciation QA: ${decision}` },
+        token.trim()
+      );
+      const data = await fetchAudioTargets(review.draftId, token.trim());
+      setAudioData(data);
+      setStatusMessage(`Marked clip ${clipRecordId} as ${decision}.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not review clip.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClonePublishedToDraft(sourceVersion) {
+    if (!review.publication?.packId) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const cloned = await clonePackToDraft(
+        review.publication.packId,
+        { sourceVersion, actorRole },
+        token.trim()
+      );
+      setAudioData(null);
+      applyServerReview(
+        cloned,
+        `Cloned ${review.publication.packId} v${sourceVersion} into draft ${cloned.draftId}. Existing versions stay immutable.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not clone published version.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
               <fieldset
                 key={`${part.id}-${idx}`}
                 className={isSelected ? "review-fieldset review-fieldset-active" : "review-fieldset"}
@@ -637,6 +873,95 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
           </div>
 
           <div className="review-fieldset">
+            <div className="studio-top-row">
+              <h3 className="subsection-heading">Audio Clips & Pronunciation Review</h3>
+              <button
+                type="button"
+                className="btn btn-quiet"
+                disabled={busy}
+                onClick={handleLoadAudioTargets}
+              >
+                Load audio targets
+              </button>
+            </div>
+            <p className="hint">
+              Import approved human Hindi recordings first. Optional Sarvam Bulbul synthesis stays
+              server-side only (never sends student data; requires explicit billable approval).
+            </p>
+            {audioData && (
+              <>
+                <p className="hint">
+                  Sarvam key configured on backend:{" "}
+                  <strong>{audioData.sarvamKeyConfigured ? "Yes" : "No (human recordings / local voice only)"}</strong>{" "}
+                  · Dry-run estimate: <strong>{audioData.dryRun.charactersToBill}</strong> chars (
+                  {audioData.dryRun.billableCallsRequired} call(s), ~INR{" "}
+                  {audioData.dryRun.estimatedCostInr})
+                </p>
+                <p className="hint">{audioData.dryRun.rateNote}</p>
+                <ul className="draft-list">
+                  {audioData.targets.map((target) => {
+                    const stagedForTarget = audioData.stagedClips.filter(
+                      (clip) => clip.clipId === target.clipId
+                    );
+                    return (
+                      <li key={target.clipId} className="draft-detail-card">
+                        <p>
+                          <code>{target.clipId}</code> · {target.section} ·{" "}
+                          {target.essential ? "Essential" : "Optional"} · {target.charCount} chars
+                        </p>
+                        <p lang="hi">{target.text}</p>
+                        {target.technicalTerms?.length > 0 && (
+                          <p className="hint">
+                            Review words/units: {target.technicalTerms.join(", ")}
+                          </p>
+                        )}
+                        <label className="studio-label">
+                          Import human recording ({target.clipId})
+                          <input
+                            type="file"
+                            accept="audio/wav,audio/mpeg,audio/ogg,audio/flac"
+                            className="studio-input studio-num-full"
+                            onChange={(e) => {
+                              handleImportClip(target.clipId, e.target.files?.[0] ?? null);
+                              e.target.value = "";
+                            }}
+                          />
+                        </label>
+                        {stagedForTarget.map((clip) => (
+                          <div key={clip.clipRecordId} className="studio-inline-row">
+                            <span className="hint">
+                              {clip.sourceType} · {clip.reviewStatus} · {clip.byteLength} B ·{" "}
+                              {clip.mediaType}
+                            </span>
+                            <div className="studio-inline-row">
+                              <button
+                                type="button"
+                                className="btn btn-quiet"
+                                disabled={busy || clip.reviewStatus === "invalidated"}
+                                onClick={() => handleReviewAudioClip(clip.clipRecordId, "approved", true)}
+                              >
+                                Approve & permit
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-quiet"
+                                disabled={busy}
+                                onClick={() => handleReviewAudioClip(clip.clipRecordId, "rejected", false)}
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            )}
+          </div>
+
+          <div className="review-fieldset">
             <h3 className="subsection-heading">Publication Gate (Human Visual Sign-Off)</h3>
             <p className="hint">
               Save pending edits before publishing. Rule checks alone cannot prove visual truth.
@@ -736,6 +1061,14 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
                         onClick={() => handleRevertLatest(ver.version)}
                       >
                         Revert latest to v{ver.version}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        disabled={busy}
+                        onClick={() => handleClonePublishedToDraft(ver.version)}
+                      >
+                        Clone v{ver.version} to draft
                       </button>
                     </div>
                   </li>

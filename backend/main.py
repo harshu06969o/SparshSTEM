@@ -12,14 +12,17 @@ import secrets
 from collections.abc import Callable
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai import (
+    DEFAULT_DRAFT_LANGUAGE,
     DEFAULT_MODEL_TAG,
     DEFAULT_TIMEOUT_SECONDS,
     MAX_CONTEXT_CHARS,
+    STUDIO_PROMPT_VERSION,
+    STUDIO_SCHEMA_VERSION,
     InvalidAIOutputError,
     LocalAIError,
     MissingModelError,
@@ -29,8 +32,26 @@ from ai import (
     StudioDraftRecord,
     UnsupportedModelError,
     generate_studio_draft,
+    lookup_ollama_model_digest,
+    normalize_context_text,
 )
 from models import HealthResponse, LessonPack, PackSummary, PublishedVersionInfo
+from ocr import OCRPageResult, run_marker_ocr_for_page
+from speech import (
+    DEFAULT_AUDIO_CODEC,
+    DEFAULT_SARVAM_MODEL,
+    DEFAULT_SARVAM_SPEAKER,
+    SUPPORTED_HINDI_LANGUAGE,
+    SpeechAuthError,
+    SpeechConfigError,
+    SpeechError,
+    SpeechNetworkError,
+    SpeechQuotaError,
+    SpeechValidationError,
+    build_speech_dry_run,
+    extract_review_audio_targets,
+    synthesize_with_sarvam,
+)
 from pdf import (
     MAX_PDF_BYTES,
     MAX_REQUEST_BYTES,
@@ -47,6 +68,7 @@ from pdf import (
     crop_page,
     delete_document,
     ensure_runtime_dir,
+    load_document_meta,
     render_page,
     save_validated_pdf,
 )
@@ -57,23 +79,34 @@ from store import (
     ReviewNotFoundError,
     RevisionConflictError,
     StoreError,
+    build_draft_cache_key,
+    clone_published_pack_to_draft,
     create_review_draft,
+    delete_cached_drafts_for_document,
+    find_audio_clip_by_dedup_key,
+    get_cached_draft,
+    get_existing_audio_dedup_keys,
     get_published_asset_bytes,
     get_published_pack,
     get_review,
+    get_staged_audio_bytes,
+    list_audio_clips_for_draft,
     list_published_pack_summaries,
     list_published_pack_versions,
     list_reviews,
+    prune_orphaned_draft_cache,
     publish_review,
+    put_cached_draft,
     revert_published_pack_latest,
+    review_staged_audio_clip,
     save_review_revision,
     seed_fault_demo_draft,
+    stage_audio_clip,
 )
 
 # Resolve relative to this module so starting uvicorn from another folder still works.
 SAMPLE_PACK_PATH = Path(__file__).resolve().parent / "sample.json"
 MIN_STUDIO_TOKEN_LENGTH = 24
-MAX_DRAFT_CACHE_ENTRIES = 32
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "testclient"})
 
 
@@ -84,6 +117,12 @@ class CropRequest(BaseModel):
     box: list[float]
 
 
+class OCRRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pageNumber: int = Field(ge=1)
+
+
 class DraftRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -91,6 +130,8 @@ class DraftRequest(BaseModel):
     pageNumber: int = Field(ge=1)
     box: list[float] = Field(min_length=4, max_length=4)
     nearbyContext: str = Field(default="", max_length=MAX_CONTEXT_CHARS)
+    edition: str = Field(default="local-upload", min_length=1, max_length=64)
+    language: str = Field(default=DEFAULT_DRAFT_LANGUAGE, min_length=2, max_length=12)
     bypassCache: bool = False
 
 
@@ -130,6 +171,45 @@ class RevertPackRequest(BaseModel):
     targetVersion: int = Field(ge=1)
     actorRole: str = "teacher_reviewer"
     note: str = Field(default="", max_length=400)
+
+
+class ClonePackDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sourceVersion: int | None = Field(default=None, ge=1)
+    actorRole: str = "teacher_reviewer"
+
+
+class AudioDryRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draftId: str = Field(min_length=1, max_length=64)
+    model: str = DEFAULT_SARVAM_MODEL
+    speaker: str = DEFAULT_SARVAM_SPEAKER
+    languageCode: str = SUPPORTED_HINDI_LANGUAGE
+    codec: str = DEFAULT_AUDIO_CODEC
+
+
+class AudioSynthesizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draftId: str = Field(min_length=1, max_length=64)
+    clipId: str = Field(min_length=1, max_length=64)
+    model: str = DEFAULT_SARVAM_MODEL
+    speaker: str = DEFAULT_SARVAM_SPEAKER
+    languageCode: str = SUPPORTED_HINDI_LANGUAGE
+    codec: str = DEFAULT_AUDIO_CODEC
+    confirmBillable: bool = False
+    actorRole: str = "content_author"
+
+
+class AudioClipReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: str = Field(min_length=1, max_length=16)
+    permitted: bool = False
+    actorRole: str = "teacher_reviewer"
+    note: str = Field(default="", max_length=300)
 
 
 def load_lesson_packs(fixture_paths: list[Path]) -> dict[str, LessonPack]:
@@ -219,16 +299,31 @@ def _map_store_error(exc: StoreError) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc))
 
 
+def _map_speech_error(exc: SpeechError) -> HTTPException:
+    if isinstance(exc, SpeechAuthError):
+        return HTTPException(status_code=401, detail=str(exc))
+    if isinstance(exc, SpeechQuotaError):
+        return HTTPException(status_code=402, detail=str(exc))
+    if isinstance(exc, SpeechNetworkError):
+        return HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, (SpeechConfigError, SpeechValidationError)):
+        return HTTPException(status_code=422, detail=str(exc))
+    return HTTPException(status_code=502, detail=str(exc))
+
+
 def _build_studio_router(
     expected_token: str,
     runtime_dir: Path,
     db_path: Path,
     draft_generator: Callable[..., StudioDraftRecord],
+    prompt_version: str,
+    model_digest_lookup: Callable[[str], tuple[str | None, str]],
+    ocr_runner: Callable[[Path, int], OCRPageResult],
+    tts_synthesizer: Callable[..., dict],
 ) -> APIRouter:
     # Native FastAPI max_body_size rejects oversized uploads before multipart buffering.
     router = APIRouter(prefix="/api/studio", max_body_size=MAX_REQUEST_BYTES)
     inference_semaphore = asyncio.Semaphore(1)
-    draft_cache: dict[str, StudioDraftRecord] = {}
 
     def require_studio_bearer(request: Request) -> None:
         # Reject non-loopback callers so studio routes stay on the presenter's machine.
@@ -302,6 +397,24 @@ def _build_studio_router(
         except PDFError as exc:
             raise _map_pdf_error(exc) from exc
 
+    @router.post(
+        "/documents/{doc_id}/ocr",
+        dependencies=[Depends(require_studio_bearer)],
+        response_model=OCRPageResult,
+    )
+    def post_pdf_ocr(doc_id: str, body: OCRRequest) -> OCRPageResult:
+        # Validate document ID and page bounds against private metadata before running optional OCR.
+        try:
+            meta = load_document_meta(doc_id, runtime_dir=runtime_dir)
+            if body.pageNumber < 1 or body.pageNumber > int(meta["pageCount"]):
+                raise PDFPageOutOfRangeError(
+                    f"Page {body.pageNumber} is outside 1..{meta['pageCount']}."
+                )
+        except PDFError as exc:
+            raise _map_pdf_error(exc) from exc
+        pdf_path = runtime_dir / f"{doc_id}.pdf"
+        return ocr_runner(pdf_path, body.pageNumber)
+
     @router.post("/drafts", dependencies=[Depends(require_studio_bearer)])
     async def post_studio_draft(body: DraftRequest) -> dict:
         # Derive the exact crop PNG and hash strictly on the server; never trust client hashes.
@@ -316,37 +429,40 @@ def _build_studio_router(
         except PDFError as exc:
             raise _map_pdf_error(exc) from exc
 
+        await asyncio.to_thread(prune_orphaned_draft_cache, runtime_dir, db_path)
         crop_bytes = base64.b64decode(crop_result["imageBase64"])
+        image_digest = hashlib.sha256(crop_bytes).hexdigest()
         model_tag = os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL_TAG)
         timeout_seconds = float(
             os.environ.get("OLLAMA_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)
         )
-        bounded_context = body.nearbyContext.strip()[:MAX_CONTEXT_CHARS]
-        cache_key = hashlib.sha256(
-            crop_bytes
-            + b"\x00"
-            + f"p{body.pageNumber}".encode("utf-8")
-            + b"\x00"
-            + bounded_context.encode("utf-8")
-            + b"\x00"
-            + model_tag.encode("utf-8")
-        ).hexdigest()
+        normalized_context = normalize_context_text(body.nearbyContext, MAX_CONTEXT_CHARS)
+        safe_edition = body.edition.strip() or "local-upload"
+        safe_language = body.language.strip().lower() or DEFAULT_DRAFT_LANGUAGE
+        model_digest, digest_source = await asyncio.to_thread(model_digest_lookup, model_tag)
 
-        if not body.bypassCache and cache_key in draft_cache:
-            cached = draft_cache[cache_key]
-            cached_copy = cached.model_copy(
-                update={
-                    "status": "cached" if cached.status != "unsupported" else "unsupported",
-                    "provenance": "previously_generated_draft",
-                    "cacheBypassed": False,
+        cache_key = build_draft_cache_key(
+            image_digest=image_digest,
+            normalized_context=normalized_context,
+            edition=safe_edition,
+            source_page=body.pageNumber,
+            crop_box=body.box,
+            language=safe_language,
+            model_tag=model_tag,
+            model_digest=model_digest,
+            prompt_version=prompt_version,
+            schema_version=STUDIO_SCHEMA_VERSION,
+        )
+
+        if not body.bypassCache:
+            cached = await asyncio.to_thread(get_cached_draft, cache_key, runtime_dir, db_path)
+            if cached is not None:
+                return {
+                    **cached,
+                    "cropImageBase64": crop_result["imageBase64"],
+                    "cropWidth": crop_result["cropWidth"],
+                    "cropHeight": crop_result["cropHeight"],
                 }
-            )
-            return {
-                **cached_copy.model_dump(),
-                "cropImageBase64": crop_result["imageBase64"],
-                "cropWidth": crop_result["cropWidth"],
-                "cropHeight": crop_result["cropHeight"],
-            }
 
         # Serialize local vision inference so low-RAM laptops never run overlapping calls.
         async with inference_semaphore:
@@ -357,11 +473,17 @@ def _build_studio_router(
                         crop_png_bytes=crop_bytes,
                         source_doc_id=body.docId,
                         source_page=body.pageNumber,
-                        nearby_context=bounded_context,
-                        edition="local-upload",
+                        nearby_context=normalized_context,
+                        edition=safe_edition,
                         model_tag=model_tag,
                         timeout_seconds=timeout_seconds,
                         cache_bypassed=body.bypassCache,
+                        language=safe_language,
+                        prompt_version=prompt_version,
+                        schema_version=STUDIO_SCHEMA_VERSION,
+                        model_digest=model_digest,
+                        model_digest_source=digest_source,
+                        crop_box=body.box,
                     ),
                     timeout=timeout_seconds + 2.0,
                 )
@@ -376,13 +498,22 @@ def _build_studio_router(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        if len(draft_cache) >= MAX_DRAFT_CACHE_ENTRIES and cache_key not in draft_cache:
-            oldest_key = next(iter(draft_cache))
-            del draft_cache[oldest_key]
-        draft_cache[cache_key] = record
+        record_dict = record.model_dump()
+        record_dict["cacheKey"] = cache_key
+        record_dict["cacheHit"] = False
+        cache_count = await asyncio.to_thread(
+            put_cached_draft,
+            cache_key,
+            record_dict,
+            crop_bytes,
+            normalized_context,
+            runtime_dir,
+            db_path,
+        )
+        record_dict["cacheEntryCount"] = cache_count
 
         return {
-            **record.model_dump(),
+            **record_dict,
             "cropImageBase64": crop_result["imageBase64"],
             "cropWidth": crop_result["cropWidth"],
             "cropHeight": crop_result["cropHeight"],
@@ -399,10 +530,10 @@ def _build_studio_router(
             raise _map_pdf_error(exc) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail="Document not found.")
-        stale_keys = [k for k, v in draft_cache.items() if v.sourceDocId == doc_id]
-        for key in stale_keys:
-            del draft_cache[key]
-        return {"deleted": True, "docId": doc_id}
+        cleanup_counts = delete_cached_drafts_for_document(
+            doc_id, runtime_dir=runtime_dir, db_path=db_path
+        )
+        return {"deleted": True, "docId": doc_id, **cleanup_counts}
 
     @router.get("/reviews", dependencies=[Depends(require_studio_bearer)])
     def get_review_list() -> list[dict]:
@@ -487,6 +618,208 @@ def _build_studio_router(
         except StoreError as exc:
             raise _map_store_error(exc) from exc
 
+    @router.post("/packs/{pack_id}/clone-draft", dependencies=[Depends(require_studio_bearer)])
+    def post_clone_pack_draft(pack_id: str, body: ClonePackDraftRequest) -> dict:
+        try:
+            return clone_published_pack_to_draft(
+                pack_id=pack_id,
+                source_version=body.sourceVersion,
+                actor_role=body.actorRole,
+                runtime_dir=runtime_dir,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @router.get("/audio/targets/{draft_id}", dependencies=[Depends(require_studio_bearer)])
+    def get_audio_targets(draft_id: str) -> dict:
+        try:
+            review = get_review(draft_id, db_path=db_path)
+            clips = list_audio_clips_for_draft(draft_id, db_path=db_path)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        targets = extract_review_audio_targets(
+            review["content"], pack_version=f"rev-{review['revision']}"
+        )
+        dedup_keys = get_existing_audio_dedup_keys(draft_id=draft_id, db_path=db_path)
+        dry_run = build_speech_dry_run(targets, dedup_keys)
+        return {
+            "draftId": draft_id,
+            "sarvamKeyConfigured": bool(os.environ.get("SARVAM_API_KEY", "").strip()),
+            "targets": targets,
+            "stagedClips": clips,
+            "dryRun": dry_run,
+        }
+
+    @router.post("/audio/dry-run", dependencies=[Depends(require_studio_bearer)])
+    def post_audio_dry_run(body: AudioDryRunRequest) -> dict:
+        try:
+            review = get_review(body.draftId, db_path=db_path)
+            targets = extract_review_audio_targets(
+                review["content"], pack_version=f"rev-{review['revision']}"
+            )
+            dedup_keys = get_existing_audio_dedup_keys(draft_id=body.draftId, db_path=db_path)
+            return build_speech_dry_run(
+                targets,
+                dedup_keys,
+                model=body.model,
+                speaker=body.speaker,
+                language_code=body.languageCode,
+                codec=body.codec,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        except SpeechError as exc:
+            raise _map_speech_error(exc) from exc
+
+    @router.post("/audio/import", dependencies=[Depends(require_studio_bearer)])
+    async def post_audio_import(
+        draftId: str = Form(...),
+        clipId: str = Form(...),
+        actorRole: str = Form("content_author"),
+        note: str = Form(""),
+        file: UploadFile = File(...),
+    ) -> dict:
+        try:
+            review = get_review(draftId, db_path=db_path)
+            targets = extract_review_audio_targets(
+                review["content"], pack_version=f"rev-{review['revision']}"
+            )
+            target = next((t for t in targets if t["clipId"] == clipId), None)
+            if target is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Unknown clipId '{clipId}' for draft '{draftId}'.",
+                )
+            audio_bytes = await file.read()
+            await file.close()
+            mime_type = file.content_type or "audio/wav"
+            dedup_key = f"human:{target['textHash']}:{hashlib.sha256(audio_bytes).hexdigest()[:16]}"
+            return stage_audio_clip(
+                draft_id=draftId,
+                clip_id=clipId,
+                section=target["section"],
+                essential=bool(target["essential"]),
+                spoken_text=target["text"],
+                dedup_key=dedup_key,
+                audio_bytes=audio_bytes,
+                mime_type=mime_type,
+                source_type="human_recording",
+                provider="none",
+                paid_chars=0,
+                actor_role=actorRole,
+                note=note,
+                runtime_dir=runtime_dir,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        except (SpeechError, ValueError) as exc:
+            if isinstance(exc, SpeechError):
+                raise _map_speech_error(exc) from exc
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/audio/synthesize", dependencies=[Depends(require_studio_bearer)])
+    def post_audio_synthesize(body: AudioSynthesizeRequest) -> dict:
+        try:
+            review = get_review(body.draftId, db_path=db_path)
+            targets = extract_review_audio_targets(
+                review["content"], pack_version=f"rev-{review['revision']}"
+            )
+            target = next((t for t in targets if t["clipId"] == body.clipId), None)
+            if target is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Unknown clipId '{body.clipId}' for draft '{body.draftId}'.",
+                )
+            dry = build_speech_dry_run(
+                [target],
+                set(),
+                model=body.model,
+                speaker=body.speaker,
+                language_code=body.languageCode,
+                codec=body.codec,
+            )
+            dedup_key = dry["items"][0]["dedupKey"]
+            existing = find_audio_clip_by_dedup_key(dedup_key, db_path=db_path)
+            if existing is not None:
+                return {"reusedFromCache": True, "paidChars": 0, "clip": existing}
+
+            synth = tts_synthesizer(
+                text=target["text"],
+                model=body.model,
+                speaker=body.speaker,
+                language_code=body.languageCode,
+                codec=body.codec,
+                confirm_billable=body.confirmBillable,
+            )
+            staged = stage_audio_clip(
+                draft_id=body.draftId,
+                clip_id=body.clipId,
+                section=target["section"],
+                essential=bool(target["essential"]),
+                spoken_text=target["text"],
+                dedup_key=dedup_key,
+                audio_bytes=synth["audioBytes"],
+                mime_type=synth["mediaType"],
+                source_type="sarvam_bulbul",
+                provider="sarvam",
+                model=synth["model"],
+                speaker=synth["speaker"],
+                language=synth["languageCode"],
+                paid_chars=synth["paidChars"],
+                provider_request_id=synth.get("providerRequestId"),
+                actor_role=body.actorRole,
+                note="Synthesized via optional Sarvam Bulbul; pending human pronunciation QA.",
+                runtime_dir=runtime_dir,
+                db_path=db_path,
+            )
+            return {
+                "reusedFromCache": False,
+                "paidChars": synth["paidChars"],
+                "clip": staged,
+            }
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        except SpeechError as exc:
+            raise _map_speech_error(exc) from exc
+
+    @router.post(
+        "/audio/clips/{clip_record_id}/review",
+        dependencies=[Depends(require_studio_bearer)],
+    )
+    def post_review_audio_clip(clip_record_id: str, body: AudioClipReviewRequest) -> dict:
+        try:
+            return review_staged_audio_clip(
+                clip_record_id=clip_record_id,
+                decision=body.decision,
+                permitted=body.permitted,
+                actor_role=body.actorRole,
+                note=body.note,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get(
+        "/audio/clips/{clip_record_id}/preview",
+        dependencies=[Depends(require_studio_bearer)],
+    )
+    def get_audio_clip_preview(clip_record_id: str) -> Response:
+        try:
+            data, media_type = get_staged_audio_bytes(
+                clip_record_id, runtime_dir=runtime_dir, db_path=db_path
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        return Response(
+            content=data,
+            media_type=media_type,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
     return router
 
 
@@ -497,6 +830,10 @@ def create_app(
     runtime_dir: Path | None = None,
     db_path: Path | None = None,
     draft_generator: Callable[..., StudioDraftRecord] | None = None,
+    prompt_version: str | None = None,
+    model_digest_lookup: Callable[[str], tuple[str | None, str]] | None = None,
+    ocr_runner: Callable[[Path, int], OCRPageResult] | None = None,
+    tts_synthesizer: Callable[..., dict] | None = None,
 ) -> FastAPI:
     paths = [SAMPLE_PACK_PATH] if fixture_paths is None else fixture_paths
     # Fail fast during startup if a fixture has bad boxes, broken links, or bad traversal.
@@ -598,8 +935,38 @@ def create_app(
     token_val = os.environ.get("STUDIO_TOKEN") if studio_token is None else studio_token
     if _is_studio_configured(enabled_val, token_val):
         generator = generate_studio_draft if draft_generator is None else draft_generator
+        active_prompt_ver = (
+            os.environ.get("STUDIO_PROMPT_VERSION", STUDIO_PROMPT_VERSION)
+            if prompt_version is None
+            else prompt_version
+        )
+        # Skip loopback /api/tags calls when a unit test supplies a stubbed draft_generator.
+        digest_fn = (
+            model_digest_lookup
+            if model_digest_lookup is not None
+            else (
+                lookup_ollama_model_digest
+                if draft_generator is None
+                else (lambda _tag: (None, "tag_only"))
+            )
+        )
+        active_ocr_runner = (
+            ocr_runner
+            if ocr_runner is not None
+            else (lambda pdf_path, page_num: run_marker_ocr_for_page(pdf_path, page_num))
+        )
+        active_tts = synthesize_with_sarvam if tts_synthesizer is None else tts_synthesizer
         application.include_router(
-            _build_studio_router(token_val.strip(), target_runtime, target_db, generator)
+            _build_studio_router(
+                token_val.strip(),
+                target_runtime,
+                target_db,
+                generator,
+                active_prompt_ver,
+                digest_fn,
+                active_ocr_runner,
+                active_tts,
+            )
         )
 
     return application

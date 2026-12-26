@@ -11,6 +11,8 @@ import re
 import struct
 import sys
 import time
+import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +30,9 @@ OLLAMA_TAGS_URL = f"{OLLAMA_LOOPBACK_BASE_URL}/api/tags"
 # Explicit allowlist prevents silently switching tags or calling unexpected models.
 SUPPORTED_VISION_MODELS = frozenset({"qwen3-vl:2b", "qwen3-vl:4b", "qwen3-vl:8b"})
 DEFAULT_MODEL_TAG = "qwen3-vl:2b"
+DEFAULT_DRAFT_LANGUAGE = "hi"
+STUDIO_PROMPT_VERSION = "studio-draft-v1"
+STUDIO_SCHEMA_VERSION = "draft-1.0"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 DEFAULT_MAX_OUTPUT_BYTES = 65_536
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -316,16 +321,61 @@ class StudioDraftRecord(BaseModel):
     status: Literal["ready_for_review", "cached", "unsupported"]
     provenance: Literal["live_ai_draft", "previously_generated_draft"]
     modelTag: str
+    modelDigest: str | None = None
+    modelDigestSource: Literal["ollama_digest", "tag_only"] = "tag_only"
     elapsedSeconds: float
+    generatedAt: str = ""
+    language: str = DEFAULT_DRAFT_LANGUAGE
+    promptVersion: str = STUDIO_PROMPT_VERSION
+    schemaVersion: str = STUDIO_SCHEMA_VERSION
     repairAttempted: bool
     cropHashSha256: str
+    cropBox: list[float] = Field(default_factory=list)
     sourceDocId: str
     sourcePage: int
     edition: str
     evidenceRefsAllowed: list[str]
     graphErrors: list[str]
+    cacheKey: str = ""
+    cacheHit: bool = False
     cacheBypassed: bool
+    cacheEntryCount: int | None = None
     draft: CircuitDraftContent
+
+
+def normalize_context_text(raw: str, max_chars: int = MAX_CONTEXT_CHARS) -> str:
+    """Unicode-normalize and collapse whitespace so minor spacing edits still hit cache."""
+    normalized = unicodedata.normalize("NFC", raw or "")
+    collapsed = re.sub(r"\s+", " ", normalized).strip()
+    return collapsed[:max_chars]
+
+
+def lookup_ollama_model_digest(
+    model_tag: str,
+    timeout_seconds: float = 2.0,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[str | None, Literal["ollama_digest", "tag_only"]]:
+    """Read local Ollama's digest for the active model tag, or explicitly fall back to tag_only."""
+    try:
+        with httpx.Client(timeout=timeout_seconds, transport=transport) as client:
+            response = client.get(OLLAMA_TAGS_URL)
+        if response.status_code != 200:
+            return (None, "tag_only")
+        payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        return (None, "tag_only")
+
+    models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return (None, "tag_only")
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("name") == model_tag or entry.get("model") == model_tag:
+            digest = entry.get("digest")
+            if isinstance(digest, str) and digest.strip():
+                return (digest.strip(), "ollama_digest")
+    return (None, "tag_only")
 
 
 def validate_model_tag(model_tag: str) -> str:
@@ -518,6 +568,12 @@ def generate_studio_draft(
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
     cache_bypassed: bool = False,
+    language: str = DEFAULT_DRAFT_LANGUAGE,
+    prompt_version: str = STUDIO_PROMPT_VERSION,
+    schema_version: str = STUDIO_SCHEMA_VERSION,
+    model_digest: str | None = None,
+    model_digest_source: Literal["ollama_digest", "tag_only"] = "tag_only",
+    crop_box: list[float] | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> StudioDraftRecord:
     """Generate a strict Studio draft from a crop + bounded evidence, with 1 repair retry."""
@@ -526,7 +582,7 @@ def generate_studio_draft(
         raise ValueError("timeout_seconds must be greater than 0 and at most 600.")
 
     read_png_dimensions(crop_png_bytes)
-    bounded_context = nearby_context.strip()[:MAX_CONTEXT_CHARS]
+    bounded_context = normalize_context_text(nearby_context, MAX_CONTEXT_CHARS)
     page_id = f"p{source_page}"
     allowed_refs = build_evidence_refs(page_id, has_context=bool(bounded_context))
     crop_hash = hashlib.sha256(crop_png_bytes).hexdigest()
@@ -613,8 +669,9 @@ def generate_studio_draft(
     status: Literal["ready_for_review", "unsupported"] = (
         "unsupported" if draft.diagramStatus == "no_circuit_visible" else "ready_for_review"
     )
+    generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     draft_id = hashlib.sha256(
-        f"{crop_hash}:{page_id}:{verified_model}:{time.time_ns()}".encode("utf-8")
+        f"{crop_hash}:{page_id}:{verified_model}:{prompt_version}:{time.time_ns()}".encode("utf-8")
     ).hexdigest()[:16]
 
     return StudioDraftRecord(
@@ -622,14 +679,22 @@ def generate_studio_draft(
         status=status,
         provenance="live_ai_draft",
         modelTag=verified_model,
+        modelDigest=model_digest,
+        modelDigestSource=model_digest_source,
         elapsedSeconds=total_elapsed,
+        generatedAt=generated_at,
+        language=language,
+        promptVersion=prompt_version,
+        schemaVersion=schema_version,
         repairAttempted=repair_attempted,
         cropHashSha256=crop_hash,
+        cropBox=[round(float(v), 4) for v in crop_box] if crop_box else [],
         sourceDocId=source_doc_id,
         sourcePage=source_page,
         edition=edition,
         evidenceRefsAllowed=allowed_refs,
         graphErrors=graph_errors,
+        cacheHit=False,
         cacheBypassed=cache_bypassed,
         draft=draft,
     )

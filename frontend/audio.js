@@ -32,10 +32,38 @@ export function findReviewedAudioAsset(pack, partId) {
     (asset) =>
       asset &&
       asset.kind === "audio" &&
-      (asset.id === partId || asset.id === `audio_${partId}`) &&
+      (asset.id === partId ||
+        asset.id === `audio_${partId}` ||
+        asset.id === `audio_part_${partId}` ||
+        asset.clipId === partId ||
+        asset.clipId === `part_${partId}`) &&
       isSafeLocalAudioPath(asset.path)
   );
   return match ?? null;
+}
+
+export function getAudioCoverageSummary(pack) {
+  const cov = pack?.audioCoverage;
+  const hasReviewedAudio = Boolean(
+    pack?.provenance === "reviewed_pack" &&
+      Array.isArray(pack?.assets) &&
+      pack.assets.some((asset) => asset?.kind === "audio" && isSafeLocalAudioPath(asset.path))
+  );
+  if (!cov || typeof cov !== "object") {
+    return {
+      hasReviewedAudio,
+      completeOfflineNarration: false,
+      missingEssentialClipIds: [],
+      sourceSummary: hasReviewedAudio ? "unknown" : "none",
+    };
+  }
+  const missing = Array.isArray(cov.missingEssentialClipIds) ? cov.missingEssentialClipIds : [];
+  return {
+    hasReviewedAudio,
+    completeOfflineNarration: Boolean(cov.completeOfflineNarration) && missing.length === 0,
+    missingEssentialClipIds: missing,
+    sourceSummary: typeof cov.sourceSummary === "string" ? cov.sourceSummary : "none",
+  };
 }
 
 export function pickHindiVoice(voices) {

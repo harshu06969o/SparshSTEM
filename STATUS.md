@@ -4,74 +4,68 @@ Last updated: **2026-12-26**
 
 ## Current Stage
 
-**End-to-end immutable versioned publishing connected from Teacher Studio to Learner view.**
-All backend tests (`24 passed`), frontend unit/regression tests (`13 passed`), Vite production build (`510ms`), and Playwright E2E tests (`10 passed in 22.2s`, exit `0`) are green. Live local Ollama inference remains **`BLOCKED`** (Ollama not installed on this machine).
+**Approved Hindi audio staging, optional Sarvam Bulbul synthesis adapter, clone-to-draft republishing, and honest audio-coverage checks implemented.**
+Backend (`31 passed, 1 skipped`), frontend unit/regression (`14 passed`), Vite production build (`429ms`), and Playwright E2E (`12 passed in 23.5s`, exit `0`) are green. Actual paid Sarvam usage: **`0 characters / ₹0.00`** (no live billable API call invoked). Live Ollama & Marker/Surya remain **`BLOCKED`**.
 
 ## Files Created or Updated
 
 ### Backend (`backend/`)
-- `backend/store.py` — adds `published_packs`, `published_versions`, and `published_assets` tables inside `sparshstem.db`. `publish_review()` now atomically commits an immutable `vN` public `LessonPack` projection (opaque `pack_<hex>` ID, optional permitted PNG crop staged under ignored `backend/runtime/published/asset_<hex>.png` with SHA-256 verification and atomic rollback cleanup, safe chapter/page/figure citations, zero drafts/notes/prompts/paths/private images). Adds `revert_published_pack_latest()` (repoints `latest_version` without rewriting any version), `list_published_pack_summaries()`, `get_published_pack()`, `list_published_pack_versions()`, and path-traversal-guarded `get_published_asset_bytes()`. Includes `publication` metadata inside `_row_to_detail()` for Studio/Review
-- `backend/models.py` — adds `LayoutMode` (`simple_series_loop`, `authorised_raster`, `accessible_list_only`), optional `mediaType`/`sha256`/`version` on `AssetItem`, optional public-safe metadata (`chapter`, `sourcePage`, `printedPage`, `figureRef`, `reviewStatus`, `isOriginalDemo`) on `LessonPack` and `PackSummary`, and `PublishedVersionInfo`. Preserves full `sample.json` compatibility
-- `backend/checks.py` — adds optional `require_connected_traversal: bool = True` to `check_graph_and_traversal()` so non-chain unfamiliar diagrams still enforce unique ASCII IDs, valid endpoints, no self-links/duplicates, and complete part coverage without forcing a Hamiltonian chain
-- `backend/main.py` — shares `target_runtime`/`target_db` with public read routes even when Studio is disabled; keeps `sample.json` (`original_demo`, `isOriginalDemo=True`) clearly separate ahead of published packs; adds `GET /api/packs/{pack_id}/versions`, `GET /api/packs/{pack_id}/versions/{version}`, and `GET /api/packs/{pack_id}/versions/{version}/assets/{asset_id}` (`X-Content-Type-Options: nosniff`, immutable cache header, exact `media_type`); adds `allowDisplayArtwork` on `POST /api/studio/reviews/{draft_id}/publish` and Bearer-protected `POST /api/studio/packs/{pack_id}/revert`; also moved `save_validated_pdf()` inside `async def upload_pdf` onto `asyncio.to_thread()` so PDF worker subprocesses never block Uvicorn's event loop
-- `backend/test_app.py` — added `test_end_to_end_publish_immutable_versions_assets_revert_and_no_leaks` (total `24`): fresh temp DB + real PDF upload/crop + mocked draft → review & rename → publish v1 with artwork & private reviewer note → separate learner-only app (`STUDIO_ENABLED=0`, `/api/studio/reviews` returns `404`; Studio app unauthenticated returns `401`) → verifies zero leak of review note, `docId`, `draftId`, filenames, paths, or prompts → verifies allowlisted PNG asset (`image/png`, `nosniff`, traversal/wrong-version `404`) → rename & publish v2 without artwork (`accessible_list_only`) → verifies v1 immutable vs v2 → reverts latest pointer to v1 while v2 remains intact
+- `backend/speech.py` — implements stable-ID clip extraction (`overview`, `part_<id>`, `dir_<id>`, `equation`, `graph`, `practice_<id>`), technical-word & unit QA detector (`Ω`, decimals, powers, physics terms, English tokens), real audio container magic-byte validation (`wav`, `mp3`, `ogg`, `flac`, `aac`, `<= 8 MiB`), canonical dedup key (content + voice + language + model + codec + version), dry-run character & approximate INR list-rate estimator (`bulbul:v3` ~`₹3.00`/1k chars, `bulbul:v4-flash` ~`₹2.00`/1k chars), `compute_audio_coverage()` (never claims complete offline narration when any essential clip is missing), and optional server-side Sarvam Bulbul REST client (`POST https://api.sarvam.ai/text-to-speech`, `api-subscription-key`, `language_code: "hi-IN"`, `model`, compatible `speaker`, `output_audio_codec`, decodes `audios[0]` base64, requires `confirm_billable=True`, zero retries on `401`/`402`/`403`, capped retries on transient errors/network loss, zero student data sent).
+- `backend/store.py` — adds private `audio_clips` staging table (`backend/runtime/audio_staging/`), `stage_audio_clip()`, `list_audio_clips_for_draft()`, `find_audio_clip_by_dedup_key()`, `get_existing_audio_dedup_keys()`, `review_staged_audio_clip()`, `get_staged_audio_bytes()`, and `clone_published_pack_to_draft()` (clones immutable `vN` into a new draft linked to `pack_id` so audio updates publish as `v(N+1)` without mutating `v1..vN`). `save_review_revision()` automatically invalidates any staged clip whose phrase `text_hash` changed. `publish_review()` copies only `approved + permitted + hash-matching` clips into `backend/runtime/published/` with `byteLength`, `mediaType`, `sha256`, `clipId`, and `sourceType` plus honest `audioCoverage`.
+- `backend/models.py` — adds optional `byteLength`, `clipId`, `sourceType`, `textHash` on `AssetItem` and optional `audioCoverage` on `LessonPack` (`sample.json` stays unchanged).
+- `backend/main.py` — adds Bearer-protected Studio routes: `GET /api/studio/audio/targets/{draft_id}`, `POST /api/studio/audio/dry-run`, `POST /api/studio/audio/import`, `POST /api/studio/audio/synthesize`, `POST /api/studio/audio/clips/{clip_record_id}/review`, `GET /api/studio/audio/clips/{clip_record_id}/preview`, and `POST /api/studio/packs/{pack_id}/clone-draft`; accepts injectable `tts_synthesizer` for stubbed tests. Requires **no** `SARVAM_API_KEY` at startup.
+- `backend/.env.example` — documents optional backend-only `SARVAM_API_KEY`, `SARVAM_MODEL`, `SARVAM_SPEAKER`, and `SARVAM_CODEC` (never `VITE_*`).
+- `backend/test_app.py` — added 2 tests (total `32`: `31 passed, 1 skipped`): `test_speech_sarvam_contract_errors_and_retries` (missing billing confirm, incompatible speaker, non-`hi-IN` rejection, exact REST schema using `language_code` + `audios[]`, `401`/`402` no retry, network loss capped retries, corrupt audio rejection) and `test_speech_import_dedup_invalidation_clone_and_incomplete_publish` (clone `v1` → import human WAV → auth-gated preview → dedup blocks double-billing → publish `v2` with incomplete `audioCoverage` → edit phrase invalidates staged clip & blocks re-approval `422`).
 
 ### Frontend (`frontend/`)
-- `frontend/api.js` — adds `fetchPackVersions`, `fetchPackByIdAndVersion`, and Bearer-protected `revertPublishedPackLatest`
-- `frontend/circuitLogic.js` — adds `authorised_raster` mode (only for same-origin allowlisted `/api/packs/.../assets/...` `image/png` assets; rejects remote URLs) and honest `accessible_list_only` fallback without inventing wire routes or substituting `sample.json`
-- `frontend/Circuit.jsx` — adds `AuthorisedRasterDiagram` (semantic interactive button overlays, zero invented wires), explicit `"स्थानिक दृश्य उपलब्ध नहीं है"` / `"Spatial view is unavailable"` notice for unsupported visuals, and per-explanation provenance metadata (`chapter`, `PDF page`, `printed page`/`figureRef`, `reviewStatus`, `source`)
-- `frontend/App.jsx` — reads public `?pack=<id>&version=<n>` URL params (zero Studio tokens), adds compact lesson pack & version switcher separating Original demo from Reviewed packs, stops stale audio on pack/version switch, refreshes pack list when returning from Studio, and includes connected neighbour names in `buildPartSpeechText()` so renaming a part updates lesson text, neighbours, and spoken text
-- `frontend/Review.jsx` — adds optional `allowDisplayArtwork` checkbox (when a crop image exists), displays the **Published Immutable Pack** card with opaque ID, **Open as learner** link (strictly zero token in URL/storage), per-version **Open vN** links, and **Revert latest to vN** buttons
-- `frontend/styles.css` — adds styles for `.review-published-card`, `.open-learner-link`, `.pack-switcher-card`, `.explanation-meta`, and `.draft-box-btn-visited`
-- `frontend/circuit.test.js` — added test (total `13`) verifying `authorised_raster` overlays with no invented wires, rejection of unsafe remote asset URLs, and `accessible_list_only` fallback
-- `frontend/playwright.config.js` — wipes and recreates isolated `backend/runtime/e2e_run` per run with an ephemeral token passed only to Uvicorn and Node test runner (never Vite or `VITE_*`), `workers: 1`
-- `frontend/e2e.spec.js` — added Test 10 (total `10`): real PDF upload + real `pypdfium2` crop + real Ollama availability check (`503` while uninstalled) + fresh SQLite review → rename for v1 + publish v1 with artwork → second fresh `browser.newContext()` with zero credentials confirms `/api/studio/reviews` returns `401`, verifies authorised raster (zero `svg.diagram-svg`), traces connection to renamed neighbour, checks mocked speech text contains renamed part, verifies explanation metadata (`अध्याय 11: विद्युत`, `PDF पृष्ठ 1`, `11.1`, `reviewed_pack`) → publishes v2 without artwork → confirms v1 immutable vs v2 (`स्थानिक दृश्य उपलब्ध नहीं है`) → reverts latest pointer to v1 while v2 remains intact
+- `frontend/audio.js` — extends `findReviewedAudioAsset()` to match `clipId` / `audio_part_<id>` and adds `getAudioCoverageSummary()` (never claims complete offline narration when essential clips are missing).
+- `frontend/api.js` — adds Bearer-protected `clonePackToDraft`, `fetchAudioTargets`, `importHumanAudioClip`, and `reviewStagedAudioClip`.
+- `frontend/App.jsx` & `frontend/Circuit.jsx` — displays honest `"अधूरा ऑफ़लाइन ऑडियो"` / `"Incomplete offline narration"` notice when essential clips are missing; prefers approved audio without requiring any browser speech engine, then `hi-IN` voice fallback, then always full Hindi transcript.
+- `frontend/Review.jsx` — adds **Audio Clips & Pronunciation Review** section (targets, technical words/units QA list, dry-run char/cost estimate, human recording import, approve & permit / reject controls) and **Clone vN to draft** button inside **Published Immutable Pack**.
+- `frontend/audio.test.js` — added test (total `14`) verifying `clipId` matching and incomplete `audioCoverage` honesty.
+- `frontend/e2e.spec.js` — added Test 12 (total `12`) playing a real generated Hindi WAV clip with `window.speechSynthesis = undefined` and verifying the `"अधूरा ऑफ़लाइन ऑडियो"` banner.
 
 ### Root Docs
-- `README.md` — updated stage banner, public version/asset API list, and plain-English explanations of immutable versioned packs, opaque IDs, allowlisted assets, pointer revert, and unfamiliar diagram rendering
-- `STATUS.md` — updated with exact test/build results, earliest working GenAI walkthrough record, open risks, and next step
+- `README.md` — updated stage banner, file tree, verified Sarvam REST schema notes, and human-recording fallback documentation (with equivalent labels `human_recording` vs `sarvam_bulbul`).
+- `STATUS.md` — updated with exact test/build results, zero paid usage record, skipped/blocked checks, and next step.
 
-## Earliest Working GenAI Walkthrough Record
+## Paid API Usage Record
 
-- **Date:** `2026-12-26`
-- **Real PDF → Crop → SQLite Review → Immutable Publish → Unauthenticated Learner → v2 → Revert:** **Working end-to-end** (verified in `backend/test_app.py` Test 24 and `frontend/e2e.spec.js` Test 10 against a fresh SQLite DB and real `pypdfium2` crop).
-- **Live local Ollama (`qwen3-vl:2b`) step:** **`BLOCKED`** — `ollama` is not installed on this machine (`POST /api/studio/drafts` honestly returns `503` when unreachable). Draft input in Test 10 used an unreviewed `previously_generated_draft` fixture paired with the real cropped PDF PNG; live AI drafting can be plugged into the exact same workflow as soon as Ollama + `qwen3-vl:2b` are installed on `D:\OllamaModels`.
+- **Sarvam Bulbul calls executed:** `0`
+- **Actual characters billed / INR spent:** `0 characters / ₹0.00` (all tests used stubbed transports and in-memory WAV files).
 
 ## Commands Run and Evidence
 
-1. **Pre-change check**
-   - `pytest -v` → `23 passed, 1 warning in 7.95s`; `npm test` → `12 pass, 0 fail in 985.42ms` (`task-489`).
-2. **Post-change backend, unit, and build (`task-559`)**
-   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -v` → **`24 passed, 1 warning in 9.90s`**.
-   - `Set-Location frontend; npm test` → **`13 pass, 0 fail in 179.73ms`**.
-   - `Set-Location frontend; npm run build` → **Pass** (`dist/index.html 0.51 kB`, `dist/assets/index-C8l7tboK.css 16.93 kB`, `dist/assets/index-Df9vVBWS.js 305.91 kB`, `510ms`).
-3. **E2E failure caught & fixed**
-   - First Playwright run (`task-564`) passed Tests 1–9 and hit `read ECONNRESET` on Test 10's `POST /api/studio/documents` through the Vite dev proxy while `upload_pdf` ran `save_validated_pdf()` synchronously inside `async def`.
-   - Direct uvicorn probe succeeded (`200 OK` in `1.62s`), and isolated Test 10 re-run passed (`task-583`, `1 passed in 24.7s`).
-   - Moved `save_validated_pdf()` onto `await asyncio.to_thread(...)` in `backend/main.py` so PDF inspection never stalls Uvicorn's event loop.
-4. **Final re-verification after fix**
-   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -v` → **`24 passed, 1 warning in 6.37s`**.
-   - `Set-Location frontend; npm run test:e2e` (solo, `task-593`) → **`10 passed (22.2s)`**, exit `0`.
+1. **Pre-change check (`task-720`)**
+   - `pytest -v` → `29 passed, 1 skipped, 1 warning in 16.78s`; `npm test` → `13 pass, 0 fail in 140.61ms`.
+2. **Post-change backend, unit, and build (`task-782`)**
+   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -v` → **`31 passed, 1 skipped, 1 warning in 12.48s`**.
+   - `Set-Location frontend; npm test` → **`14 pass, 0 fail in 121.78ms`**.
+   - `Set-Location frontend; npm run build` → **Pass** (`dist/index.html 0.51 kB`, `dist/assets/index-EFtHRbRx.css 17.55 kB`, `dist/assets/index-DT1YDOiT.js 319.06 kB`, `429ms`).
+3. **Playwright E2E solo (`task-787`)**
+   - `Set-Location frontend; npm run test:e2e` → **`12 passed (23.5s)`**, exit `0`.
 
 ## Verification Status
 
 | Check | Status | Reason / Evidence |
 | --- | --- | --- |
-| Backend tests (`pytest -v`) | **Pass** | `24 passed, 1 warning in 6.37s` — includes fresh-DB publish v1/v2, zero leakage, allowlisted PNG assets, traversal `404`, pointer revert, and denied teacher routes. |
-| Frontend unit/regression (`npm test`) | **Pass** | `13 pass, 0 fail in 179.73ms` — includes `authorised_raster`, unsafe URL rejection, `accessible_list_only`, and Studio/Review security guards. |
-| Production build (`npm run build`) | **Pass** | Built cleanly in `510ms` into `frontend/dist/`. |
-| Playwright E2E (`npm run test:e2e`) | **Pass** | `10 passed (22.2s)`, exit `0` — real PDF/crop/DB publish v1/v2, unauthenticated second context denied `401`, renamed part in lesson/neighbours/speech, immutable v1 vs v2, and revert. |
-| Live local Ollama draft inference | **Blocked** | Ollama is not installed on this machine; `POST /api/studio/drafts` honestly returns `503`. |
-| Physical Android TalkBack check | **Skipped** | No physical Android device attached in this environment; verify manually on target phone. |
+| Backend tests (`pytest -v`) | **Pass** | `31 passed, 1 skipped, 1 warning in 12.48s` — Sarvam REST contract, `401`/`402`/network retries, bad audio bytes, human WAV import, dedup, clone-to-draft, incomplete `audioCoverage`, phrase-change invalidation. |
+| Opt-in live Ollama smoke | **Skipped** | `RUN_LIVE_AI_SMOKE=1` not set; Ollama not installed locally. |
+| Live billable Sarvam Bulbul synthesis | **Skipped / Not Authorized** | No `SARVAM_API_KEY` set and no explicit billable approval given (`0 chars / ₹0.00`). |
+| Real Marker + Surya Hindi OCR comparison | **Blocked / Untested** | Optional `marker-pdf` / `surya-ocr` not installed (`C:` has only `6.08 GB` free; awaiting approval for `D:`). |
+| Frontend unit/regression (`npm test`) | **Pass** | `14 pass, 0 fail in 121.78ms`. |
+| Production build (`npm run build`) | **Pass** | Built cleanly in `429ms` into `frontend/dist/`. |
+| Playwright E2E (`npm run test:e2e`) | **Pass** | `12 passed (23.5s)`, exit `0` — real WAV playback with `speechSynthesis = undefined` + incomplete offline narration notice. |
+| Physical Android TalkBack check | **Skipped** | No physical Android device attached in this environment. |
 
 ## Open Risks
 
-- **Live Qwen3-VL inference still blocked**: Pending user consent to install Ollama and pull `qwen3-vl:2b` onto `D:\OllamaModels`.
-- **Uncommitted earlier work in working tree**: Modifications from the previous review-editor stage remain uncommitted alongside these changes (never auto-committed).
-- **Transient ECONNRESET noted once before `asyncio.to_thread` fix**: Re-run passed 10/10 cleanly; monitor if large multi-page PDF uploads ever stall Vite's dev proxy on Windows loopback.
+- **No real human-recorded Hindi narration clips imported yet**: Human-recording pipeline is verified with valid silent PCM WAV test files; real voice recordings should be imported and reviewed for pronunciation of `Ω`, decimals, powers, and Hindi physics terms before learner release.
+- **Sarvam pricing & terms can change**: Published pay-as-you-go rates (`₹3.00`/`₹2.00` per 1k chars) are used only as approximate dry-run estimates.
+- **Tight `C:` disk space (`6.08 GB` free)**, **Ollama**, and **Marker/Surya** blockers remain carried over.
 - **Starlette `1.11.2` deprecation warning on `httpx`**: Carried over.
 
 ## Next Step
 
-1. Manually launch FastAPI with `STUDIO_ENABLED=1` and a local `STUDIO_TOKEN`, open **शिक्षक स्टूडियो**, review and publish a pack, click **Open as learner**, verify `/api/studio/reviews` is denied without the token, publish a v2 correction, compare v1 vs v2, and revert latest to v1.
-2. Share your next prompt when ready (e.g., installing Ollama for live `qwen3-vl:2b` inference, offline PWA packaging, practice/MathML, or TalkBack field testing).
+1. Record or import real Hindi narration clips for `overview` and each part in **Review → Audio Clips & Pronunciation Review**, approve/permit each clip, publish a new version via **Clone vN to draft**, and verify playback with `speechSynthesis` disabled.
+2. Share your next prompt when ready (or approve installing Ollama / Marker on `D:` / setting `SARVAM_API_KEY` if you want live synthesis).

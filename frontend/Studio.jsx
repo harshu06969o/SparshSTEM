@@ -1,9 +1,10 @@
-// Local teacher authoring workspace for approved PDF uploads, page previews, cropping, and text review.
+// Local teacher authoring workspace for approved PDF uploads, cropping, and strict AI drafts.
 import { useRef, useState } from "react";
 import {
   cropStudioPage,
   deleteStudioPdf,
   fetchStudioPage,
+  generateStudioDraft,
   uploadStudioPdf,
 } from "./api.js";
 
@@ -47,8 +48,27 @@ function normalizedPointFromPointer(event, imgElement) {
   };
 }
 
+function draftStatusLabel(status) {
+  if (status === "generating") {
+    return "Generating draft (exact percentage unavailable)";
+  }
+  if (status === "ready_for_review") {
+    return "Ready for review · Live AI draft";
+  }
+  if (status === "cached") {
+    return "Cached · Previously generated draft";
+  }
+  if (status === "unsupported") {
+    return "Unsupported (no circuit visible)";
+  }
+  if (status === "failed") {
+    return "Failed — previous draft kept if available";
+  }
+  return "Not generated yet";
+}
+
 export default function Studio({ onBackToLesson }) {
-  // Token stays strictly in React session memory — never localStorage, URL, or logs.
+  // Token stays strictly in React session memory — never browser storage, URL, or logs.
   const [token, setToken] = useState("");
   const [selectedFile, setSelectedFile] = useState(null);
   const [docMeta, setDocMeta] = useState(null);
@@ -63,18 +83,29 @@ export default function Studio({ onBackToLesson }) {
   const [errorMessage, setErrorMessage] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
 
+  // Draft generation state: keeps previous draft recoverable on timeout/failure.
+  const [draftStatus, setDraftStatus] = useState("idle");
+  const [draftRecord, setDraftRecord] = useState(null);
+  const [draftError, setDraftError] = useState("");
+  const [selectedDraftPartId, setSelectedDraftPartId] = useState(null);
+
   const previewImgRef = useRef(null);
   const dragStartRef = useRef(null);
+  const draftRequestSeqRef = useRef(0);
 
   const hasToken = token.trim().length > 0;
   const cropError = validateCropValues(crop);
   const isManualCorrection = pageData !== null && editedText !== pageData.extractedText;
+  const isGeneratingDraft = draftStatus === "generating";
 
   async function loadPage(targetDocId, targetPage) {
+    // Invalidate any in-flight draft response from the previous page.
+    draftRequestSeqRef.current += 1;
     setBusy(true);
     setErrorMessage("");
     setStatusMessage("");
     setCropResult(null);
+    setDraftError("");
     try {
       const rendered = await fetchStudioPage(targetDocId, targetPage, token.trim());
       setPageNumber(rendered.pageNumber);
@@ -99,11 +130,16 @@ export default function Studio({ onBackToLesson }) {
       return;
     }
 
+    draftRequestSeqRef.current += 1;
     setBusy(true);
     setErrorMessage("");
     setStatusMessage("");
     setPageData(null);
     setCropResult(null);
+    setDraftRecord(null);
+    setDraftStatus("idle");
+    setDraftError("");
+    setSelectedDraftPartId(null);
     try {
       const meta = await uploadStudioPdf(selectedFile, token.trim());
       setDocMeta(meta);
@@ -122,6 +158,7 @@ export default function Studio({ onBackToLesson }) {
     if (!docMeta || !hasToken) {
       return;
     }
+    draftRequestSeqRef.current += 1;
     setBusy(true);
     setErrorMessage("");
     try {
@@ -130,6 +167,10 @@ export default function Studio({ onBackToLesson }) {
       setPageData(null);
       setCropResult(null);
       setEditedText("");
+      setDraftRecord(null);
+      setDraftStatus("idle");
+      setDraftError("");
+      setSelectedDraftPartId(null);
       setStatusMessage("Temporary PDF deleted from local runtime storage.");
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "Delete failed.");
@@ -155,6 +196,43 @@ export default function Studio({ onBackToLesson }) {
       setErrorMessage(err instanceof Error ? err.message : "Crop failed.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleGenerateDraft(bypassCache) {
+    if (!docMeta || !pageData || cropError || !hasToken || isGeneratingDraft) {
+      return;
+    }
+    const requestSeq = draftRequestSeqRef.current + 1;
+    draftRequestSeqRef.current = requestSeq;
+    setDraftStatus("generating");
+    setDraftError("");
+
+    try {
+      const result = await generateStudioDraft(
+        {
+          docId: docMeta.docId,
+          pageNumber: pageData.pageNumber,
+          box: [crop.x, crop.y, crop.width, crop.height],
+          nearbyContext: editedText.slice(0, 2000),
+          bypassCache,
+        },
+        token.trim()
+      );
+      // Ignore stale responses if the user switched pages or triggered a newer call.
+      if (draftRequestSeqRef.current !== requestSeq) {
+        return;
+      }
+      setDraftRecord(result);
+      setSelectedDraftPartId(result.draft?.parts?.[0]?.id ?? null);
+      setDraftStatus(result.status);
+    } catch (err) {
+      if (draftRequestSeqRef.current !== requestSeq) {
+        return;
+      }
+      // Keep any previous draftRecord intact for recovery after timeout or error.
+      setDraftError(err instanceof Error ? err.message : "Draft generation failed.");
+      setDraftStatus("failed");
     }
   }
 
@@ -200,6 +278,12 @@ export default function Studio({ onBackToLesson }) {
     const num = Number(rawValue);
     setCrop((prev) => ({ ...prev, [field]: Number.isFinite(num) ? num : 0 }));
   }
+
+  const draftParts = draftRecord?.draft?.parts ?? [];
+  const draftConnections = draftRecord?.draft?.connections ?? [];
+  const unresolvedItems = draftRecord?.draft?.unresolvedItems ?? [];
+  const activeDraftPart =
+    draftParts.find((part) => part.id === selectedDraftPartId) ?? null;
 
   return (
     <main id="main-content" tabIndex={-1} className="study-main studio-main">
@@ -267,7 +351,7 @@ export default function Studio({ onBackToLesson }) {
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={busy || !hasToken || !selectedFile}
+              disabled={busy || isGeneratingDraft || !hasToken || !selectedFile}
             >
               {busy ? "Working..." : "Upload PDF"}
             </button>
@@ -275,7 +359,7 @@ export default function Studio({ onBackToLesson }) {
               <button
                 type="button"
                 className="btn btn-quiet"
-                disabled={busy}
+                disabled={busy || isGeneratingDraft}
                 onClick={handleDeleteDocument}
               >
                 Delete temporary PDF
@@ -306,7 +390,7 @@ export default function Studio({ onBackToLesson }) {
             <button
               type="button"
               className="btn btn-nav"
-              disabled={busy || pageNumber <= 1}
+              disabled={busy || isGeneratingDraft || pageNumber <= 1}
               onClick={() => loadPage(docMeta.docId, pageNumber - 1)}
             >
               Previous page
@@ -326,7 +410,7 @@ export default function Studio({ onBackToLesson }) {
             <button
               type="button"
               className="btn btn-secondary"
-              disabled={busy}
+              disabled={busy || isGeneratingDraft}
               onClick={() => loadPage(docMeta.docId, pageNumber)}
             >
               Load page
@@ -334,7 +418,7 @@ export default function Studio({ onBackToLesson }) {
             <button
               type="button"
               className="btn btn-nav"
-              disabled={busy || pageNumber >= docMeta.pageCount}
+              disabled={busy || isGeneratingDraft || pageNumber >= docMeta.pageCount}
               onClick={() => loadPage(docMeta.docId, pageNumber + 1)}
             >
               Next page
@@ -441,7 +525,7 @@ export default function Studio({ onBackToLesson }) {
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || Boolean(cropError)}
+            disabled={busy || isGeneratingDraft || Boolean(cropError)}
             onClick={handlePreviewCrop}
           >
             Preview crop
@@ -506,6 +590,209 @@ export default function Studio({ onBackToLesson }) {
             >
               Reset to raw PDF text
             </button>
+          )}
+        </section>
+      )}
+
+      {pageData && (
+        <section className="card studio-section">
+          <div className="studio-top-row">
+            <h2 className="section-heading">5. Generate Local AI Draft (Unreviewed)</h2>
+            <span className="provenance-badge">{draftStatusLabel(draftStatus)}</span>
+          </div>
+
+          <p className="hint">
+            Sends only the rendered crop, page ID, and bounded nearby Hindi text to loopback
+            Ollama. Never auto-approves facts or fills missing items from sample.json.
+          </p>
+
+          <div className="studio-inline-row">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy || isGeneratingDraft || Boolean(cropError) || !hasToken}
+              onClick={() => handleGenerateDraft(false)}
+            >
+              {isGeneratingDraft ? "Generating..." : "Generate draft"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy || isGeneratingDraft || Boolean(cropError) || !hasToken}
+              onClick={() => handleGenerateDraft(true)}
+            >
+              Generate again
+            </button>
+          </div>
+
+          {isGeneratingDraft && (
+            <p className="audio-active-line" role="status" aria-live="polite">
+              Waiting for local Ollama model… Please stay on this page. Exact percentage is not available.
+            </p>
+          )}
+
+          {draftStatus === "failed" && draftError && (
+            <div className="error-card studio-alert" role="alert">
+              <p>{draftError}</p>
+              {draftRecord && (
+                <p className="hint">
+                  The previous draft below is still available for recovery.
+                </p>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || isGeneratingDraft}
+                onClick={() => handleGenerateDraft(false)}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {draftRecord && (
+            <div className="studio-draft-view">
+              <p className="hint">
+                Model: <code>{draftRecord.modelTag}</code> · Time:{" "}
+                {draftRecord.elapsedSeconds}s · Page {draftRecord.sourcePage} · Edition:{" "}
+                <code>{draftRecord.edition}</code> · Crop SHA-256:{" "}
+                <code>{draftRecord.cropHashSha256.slice(0, 12)}…</code>
+                {draftRecord.repairAttempted ? " · 1 structure repair used" : ""}
+              </p>
+              <p className="hint">
+                Allowed evidence refs: {draftRecord.evidenceRefsAllowed.join(", ")}
+              </p>
+
+              {draftRecord.status === "unsupported" ? (
+                <p className="audio-warning-line">
+                  No circuit was detected in this crop — the model did not guess components.
+                </p>
+              ) : null}
+
+              <div className="draft-overview">
+                <h3 className="subsection-heading">Hindi overview (draft)</h3>
+                <p lang="hi">{draftRecord.draft.overviewHi}</p>
+              </div>
+
+              {draftRecord.cropImageBase64 && (
+                <div className="draft-overlay-wrap">
+                  <img
+                    className="studio-crop-img"
+                    src={`data:image/png;base64,${draftRecord.cropImageBase64}`}
+                    alt={`Draft crop preview for page ${draftRecord.sourcePage}`}
+                  />
+                  {draftParts.map((part) => {
+                    const [x, y, w, h] = part.box;
+                    const isSelected = part.id === selectedDraftPartId;
+                    return (
+                      <button
+                        key={part.id}
+                        type="button"
+                        className={
+                          isSelected
+                            ? "draft-box-btn draft-box-btn-active"
+                            : "draft-box-btn"
+                        }
+                        style={{
+                          left: `${x * 100}%`,
+                          top: `${y * 100}%`,
+                          width: `${w * 100}%`,
+                          height: `${h * 100}%`,
+                        }}
+                        aria-pressed={isSelected}
+                        aria-label={`${part.nameHi} (${part.nameEn})`}
+                        onClick={() => setSelectedDraftPartId(part.id)}
+                      >
+                        <span className="draft-box-tag">{part.id}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {draftParts.length > 0 && (
+                <div>
+                  <h3 className="subsection-heading">Draft parts (select to inspect)</h3>
+                  <ul className="draft-list">
+                    {draftParts.map((part) => {
+                      const isSelected = part.id === selectedDraftPartId;
+                      return (
+                        <li key={part.id}>
+                          <button
+                            type="button"
+                            className={
+                              isSelected ? "picker-btn picker-btn-active" : "picker-btn"
+                            }
+                            aria-pressed={isSelected}
+                            onClick={() => setSelectedDraftPartId(part.id)}
+                          >
+                            <span lang="hi">{part.nameHi}</span>
+                            <span className="hint">
+                              ({part.nameEn} · {part.kind})
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {activeDraftPart && (
+                <div className="draft-detail-card">
+                  <h3 className="subsection-heading" lang="hi">
+                    {activeDraftPart.nameHi} ({activeDraftPart.nameEn})
+                  </h3>
+                  <p>
+                    <strong>Observed:</strong> {activeDraftPart.observedAppearance}
+                  </p>
+                  <p lang="hi">
+                    <strong>Inferred function:</strong> {activeDraftPart.inferredPurposeHi}
+                  </p>
+                  <p className="hint">
+                    Evidence: {activeDraftPart.evidenceRefs.join(", ")} · Box:{" "}
+                    {activeDraftPart.box.join(", ")}
+                  </p>
+                </div>
+              )}
+
+              {draftConnections.length > 0 && (
+                <div>
+                  <h3 className="subsection-heading">Connections & evidence</h3>
+                  <ul className="draft-list">
+                    {draftConnections.map((conn) => (
+                      <li key={conn.id} className="draft-detail-card">
+                        <p>
+                          <code>{conn.fromId}</code> ↔ <code>{conn.toId}</code> ·{" "}
+                          <strong>{conn.certainty}</strong>
+                        </p>
+                        <p lang="hi">{conn.descriptionHi}</p>
+                        <p className="hint">Evidence: {conn.evidenceRefs.join(", ")}</p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div>
+                <h3 className="subsection-heading">Unresolved items</h3>
+                {unresolvedItems.length === 0 ? (
+                  <p className="hint">None reported by model (human review still required).</p>
+                ) : (
+                  <ul className="links-list">
+                    {unresolvedItems.map((item, idx) => (
+                      <li key={`${idx}-${item}`}>{item}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {draftRecord.graphErrors?.length > 0 && (
+                <p className="audio-warning-line">
+                  Graph checks flagged: {draftRecord.graphErrors.join(" | ")}
+                </p>
+              )}
+            </div>
           )}
         </section>
       )}

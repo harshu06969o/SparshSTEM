@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import hashlib
 import hmac
 import json
 import os
 import secrets
+from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
+from ai import (
+    DEFAULT_MODEL_TAG,
+    DEFAULT_TIMEOUT_SECONDS,
+    MAX_CONTEXT_CHARS,
+    InvalidAIOutputError,
+    LocalAIError,
+    MissingModelError,
+    ModelTimeoutError,
+    OllamaRequestError,
+    OversizedOutputError,
+    StudioDraftRecord,
+    UnsupportedModelError,
+    generate_studio_draft,
+)
 from models import HealthResponse, LessonPack, PackSummary
 from pdf import (
     MAX_PDF_BYTES,
@@ -35,6 +53,7 @@ from pdf import (
 # Resolve relative to this module so starting uvicorn from another folder still works.
 SAMPLE_PACK_PATH = Path(__file__).resolve().parent / "sample.json"
 MIN_STUDIO_TOKEN_LENGTH = 24
+MAX_DRAFT_CACHE_ENTRIES = 32
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "testclient"})
 
 
@@ -43,6 +62,16 @@ class CropRequest(BaseModel):
 
     pageNumber: int
     box: list[float]
+
+
+class DraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    docId: str = Field(min_length=32, max_length=32)
+    pageNumber: int = Field(ge=1)
+    box: list[float] = Field(min_length=4, max_length=4)
+    nearbyContext: str = Field(default="", max_length=MAX_CONTEXT_CHARS)
+    bypassCache: bool = False
 
 
 def load_lesson_packs(fixture_paths: list[Path]) -> dict[str, LessonPack]:
@@ -98,9 +127,29 @@ def _map_pdf_error(exc: PDFError) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc))
 
 
-def _build_studio_router(expected_token: str, runtime_dir: Path) -> APIRouter:
+def _map_ai_error(exc: LocalAIError) -> HTTPException:
+    if isinstance(exc, UnsupportedModelError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, MissingModelError):
+        return HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, ModelTimeoutError):
+        return HTTPException(status_code=504, detail=str(exc))
+    if isinstance(exc, (OversizedOutputError, InvalidAIOutputError)):
+        return HTTPException(status_code=502, detail=str(exc))
+    if isinstance(exc, OllamaRequestError):
+        return HTTPException(status_code=503, detail=str(exc))
+    return HTTPException(status_code=502, detail=str(exc))
+
+
+def _build_studio_router(
+    expected_token: str,
+    runtime_dir: Path,
+    draft_generator: Callable[..., StudioDraftRecord],
+) -> APIRouter:
     # Native FastAPI max_body_size rejects oversized uploads before multipart buffering.
     router = APIRouter(prefix="/api/studio", max_body_size=MAX_REQUEST_BYTES)
+    inference_semaphore = asyncio.Semaphore(1)
+    draft_cache: dict[str, StudioDraftRecord] = {}
 
     def require_studio_bearer(request: Request) -> None:
         # Reject non-loopback callers so studio routes stay on the presenter's machine.
@@ -169,6 +218,92 @@ def _build_studio_router(expected_token: str, runtime_dir: Path) -> APIRouter:
         except PDFError as exc:
             raise _map_pdf_error(exc) from exc
 
+    @router.post("/drafts", dependencies=[Depends(require_studio_bearer)])
+    async def post_studio_draft(body: DraftRequest) -> dict:
+        # Derive the exact crop PNG and hash strictly on the server; never trust client hashes.
+        try:
+            crop_result = await asyncio.to_thread(
+                crop_page,
+                body.docId,
+                body.pageNumber,
+                body.box,
+                runtime_dir,
+            )
+        except PDFError as exc:
+            raise _map_pdf_error(exc) from exc
+
+        crop_bytes = base64.b64decode(crop_result["imageBase64"])
+        model_tag = os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL_TAG)
+        timeout_seconds = float(
+            os.environ.get("OLLAMA_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)
+        )
+        bounded_context = body.nearbyContext.strip()[:MAX_CONTEXT_CHARS]
+        cache_key = hashlib.sha256(
+            crop_bytes
+            + b"\x00"
+            + f"p{body.pageNumber}".encode("utf-8")
+            + b"\x00"
+            + bounded_context.encode("utf-8")
+            + b"\x00"
+            + model_tag.encode("utf-8")
+        ).hexdigest()
+
+        if not body.bypassCache and cache_key in draft_cache:
+            cached = draft_cache[cache_key]
+            cached_copy = cached.model_copy(
+                update={
+                    "status": "cached" if cached.status != "unsupported" else "unsupported",
+                    "provenance": "previously_generated_draft",
+                    "cacheBypassed": False,
+                }
+            )
+            return {
+                **cached_copy.model_dump(),
+                "cropImageBase64": crop_result["imageBase64"],
+                "cropWidth": crop_result["cropWidth"],
+                "cropHeight": crop_result["cropHeight"],
+            }
+
+        # Serialize local vision inference so low-RAM laptops never run overlapping calls.
+        async with inference_semaphore:
+            try:
+                record = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        draft_generator,
+                        crop_png_bytes=crop_bytes,
+                        source_doc_id=body.docId,
+                        source_page=body.pageNumber,
+                        nearby_context=bounded_context,
+                        edition="local-upload",
+                        model_tag=model_tag,
+                        timeout_seconds=timeout_seconds,
+                        cache_bypassed=body.bypassCache,
+                    ),
+                    timeout=timeout_seconds + 2.0,
+                )
+            except TimeoutError as exc:
+                # Leave any previous cached draft intact so the teacher can still recover it.
+                raise HTTPException(
+                    status_code=504,
+                    detail="Local draft generation timed out.",
+                ) from exc
+            except LocalAIError as exc:
+                raise _map_ai_error(exc) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if len(draft_cache) >= MAX_DRAFT_CACHE_ENTRIES and cache_key not in draft_cache:
+            oldest_key = next(iter(draft_cache))
+            del draft_cache[oldest_key]
+        draft_cache[cache_key] = record
+
+        return {
+            **record.model_dump(),
+            "cropImageBase64": crop_result["imageBase64"],
+            "cropWidth": crop_result["cropWidth"],
+            "cropHeight": crop_result["cropHeight"],
+        }
+
     @router.delete(
         "/documents/{doc_id}",
         dependencies=[Depends(require_studio_bearer)],
@@ -180,6 +315,9 @@ def _build_studio_router(expected_token: str, runtime_dir: Path) -> APIRouter:
             raise _map_pdf_error(exc) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail="Document not found.")
+        stale_keys = [k for k, v in draft_cache.items() if v.sourceDocId == doc_id]
+        for key in stale_keys:
+            del draft_cache[key]
         return {"deleted": True, "docId": doc_id}
 
     return router
@@ -190,6 +328,7 @@ def create_app(
     studio_enabled: str | None = None,
     studio_token: str | None = None,
     runtime_dir: Path | None = None,
+    draft_generator: Callable[..., StudioDraftRecord] | None = None,
 ) -> FastAPI:
     paths = [SAMPLE_PACK_PATH] if fixture_paths is None else fixture_paths
     # Fail fast during startup if a fixture has bad boxes, broken links, or bad traversal.
@@ -224,7 +363,10 @@ def create_app(
     token_val = os.environ.get("STUDIO_TOKEN") if studio_token is None else studio_token
     if _is_studio_configured(enabled_val, token_val):
         target_runtime = RUNTIME_DIR if runtime_dir is None else runtime_dir
-        application.include_router(_build_studio_router(token_val.strip(), target_runtime))
+        generator = generate_studio_draft if draft_generator is None else draft_generator
+        application.include_router(
+            _build_studio_router(token_val.strip(), target_runtime, generator)
+        )
 
     return application
 

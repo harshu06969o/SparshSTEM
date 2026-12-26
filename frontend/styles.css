@@ -946,10 +946,82 @@ body {
 
 .studio-input:focus-visible,
 .studio-num-input:focus-visible,
-.studio-textarea:focus-visible {
+.studio-textarea:focus-visible,
+.draft-box-btn:focus-visible {
   outline: 3px solid var(--navy);
   outline-offset: 2px;
   box-shadow: 0 0 0 6px var(--amber);
+}
+
+.studio-draft-view {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.draft-overview,
+.draft-detail-card {
+  padding: 0.75rem;
+  border: 1.5px solid var(--navy);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.draft-overview p,
+.draft-detail-card p {
+  margin: 0.25rem 0;
+}
+
+.draft-overlay-wrap {
+  position: relative;
+  display: inline-block;
+  width: 100%;
+  border: 2px solid var(--navy);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.draft-overlay-wrap .studio-crop-img {
+  width: 100%;
+  border: none;
+  border-radius: 0;
+}
+
+.draft-box-btn {
+  position: absolute;
+  padding: 0;
+  border: 2px dashed var(--navy);
+  background: rgba(255, 255, 255, 0.2);
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+.draft-box-btn-active {
+  border-style: solid;
+  border-width: 3px;
+  border-color: var(--teal);
+  background: rgba(246, 199, 101, 0.3);
+}
+
+.draft-box-tag {
+  padding: 0.1rem 0.35rem;
+  background: var(--navy);
+  color: #FFFFFF;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.draft-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
 }
 
 /* Double-ring focus indicator stays visible on warm white, white, and teal surfaces. */

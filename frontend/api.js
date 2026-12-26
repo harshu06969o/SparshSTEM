@@ -73,3 +73,15 @@ export function deleteStudioPdf(docId, token) {
     headers: bearerHeader(token),
   });
 }
+
+export function generateStudioDraft(payload, token, signal) {
+  return requestJson("/api/studio/drafts", {
+    method: "POST",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+}

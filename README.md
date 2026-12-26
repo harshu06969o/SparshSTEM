@@ -4,7 +4,7 @@ A GHCI 27 Accessible Learning prototype for visually impaired learners in Classe
 
 The goal is a two-part system: prepare **reviewed** interactive Hindi lessons with local AI assistance, and let Android learners use those lesson packs **offline**.
 
-> Current stage: **Teacher PDF Studio added (`backend/pdf.py`, auth-gated `/api/studio` routes, `frontend/Studio.jsx`).** Disabled by default; backend (`19 passed`), frontend unit (`12 passed`), production build (`Pass`), and Playwright E2E (`7 passed`) all green. Live Ollama inference remains blocked until Ollama is installed.
+> Current stage: **Studio draft pipeline wired (`POST /api/studio/drafts`).** Backend (`21 passed`), frontend unit (`12 passed`), production build (`Pass`), and Playwright E2E (`8 passed`) all green. Live Ollama inference remains **blocked** until Ollama is installed.
 
 ## Project Structure
 
@@ -247,3 +247,5 @@ Do **not** download model weights or install global Python packages yet. When yo
 - **Dual PDF upload caps**: FastAPI's native `max_body_size` rejects oversized requests (`413`) before multipart buffering, while chunked streaming inside `upload_pdf` enforces the strict `15 MiB` file limit even if `Content-Length` is missing or spoofed.
 - **Isolated `pypdfium2` subprocess (`--worker`)**: PDF parsing and rendering run one page at a time in a separate OS process serialized by a lock with a `30s` timeout so malformed PDFs or slow renders cannot freeze FastAPI threads or stack memory.
 - **Letterbox-free normalized cropping**: Measuring pointer drags directly against `img.getBoundingClientRect()` (inside a tight `width: 100%; height: auto` wrapper) keeps `[x, y, width, height]` locked to the real PDF page pixels across window resizes.
+- **Draft vs published schemas + 1 bounded repair**: `CircuitDraftContent` is strictly separate from `LessonPack`, forbids extra/approval/HTML/URL fields, requires cited `evidenceRefs` from the server-supplied list, allows at most one repair attempt on invalid structure only, and leaves any previous cached draft intact on timeouts or failures.
+- **Inference semaphore (`asyncio.Semaphore(1)`)**: Serializes async calls to local Ollama so low-RAM laptops never stack concurrent vision inferences, and never shows fake progress percentages.

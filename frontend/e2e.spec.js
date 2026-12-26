@@ -233,3 +233,118 @@ test("teacher studio opens explicitly, labels manual edits, and keeps crop locke
   await page.getByLabel("Editable text before inference").fill("Corrected Hindi text");
   await expect(page.getByText(/Manual correction/)).toBeVisible();
 });
+
+test("studio draft controls support generate, bypass cache, and failure recovery", async ({
+  page,
+}) => {
+  const tinyPngB64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=";
+  const fakeDocId = "1".repeat(32);
+  const draftBodies = [];
+  let failNextDraft = false;
+
+  await page.route("**/api/studio/documents", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ docId: fakeDocId, pageCount: 1, sizeBytes: 1024, pages: [] }),
+    });
+  });
+  await page.route(`**/api/studio/documents/${fakeDocId}/pages/1`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        docId: fakeDocId,
+        pageNumber: 1,
+        pageCount: 1,
+        widthPx: 600,
+        heightPx: 800,
+        rotation: 0,
+        imageBase64: tinyPngB64,
+        extractedText: "विद्युत सेल",
+        textQuality: "text_present",
+        textWarning: null,
+      }),
+    });
+  });
+  await page.route("**/api/studio/drafts", async (route) => {
+    const reqBody = route.request().postDataJSON();
+    draftBodies.push(reqBody);
+    if (failNextDraft) {
+      await route.fulfill({
+        status: 504,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "Simulated local timeout" }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        draftId: "deadbeef",
+        status: reqBody.bypassCache ? "ready_for_review" : "cached",
+        provenance: reqBody.bypassCache ? "live_ai_draft" : "previously_generated_draft",
+        modelTag: "qwen3-vl:2b",
+        elapsedSeconds: 1.25,
+        repairAttempted: false,
+        cropHashSha256: "a".repeat(64),
+        sourceDocId: fakeDocId,
+        sourcePage: 1,
+        edition: "local-upload",
+        evidenceRefsAllowed: ["crop:p1", "context:p1"],
+        graphErrors: [],
+        cacheBypassed: Boolean(reqBody.bypassCache),
+        cropImageBase64: tinyPngB64,
+        cropWidth: 300,
+        cropHeight: 240,
+        draft: {
+          diagramStatus: "circuit_detected",
+          overviewHi: "एक सेल दिखाई दे रहा है।",
+          parts: [
+            {
+              id: "cell_1",
+              nameHi: "विद्युत सेल",
+              nameEn: "Electric cell",
+              kind: "cell",
+              observedAppearance: "दो समानांतर रेखाएँ।",
+              inferredPurposeHi: "विभवांतर बनाता है।",
+              box: [0.1, 0.2, 0.3, 0.3],
+              evidenceRefs: ["crop:p1", "context:p1"],
+            },
+          ],
+          connections: [],
+          unresolvedItems: ["Check key symbol visually."],
+        },
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "शिक्षक स्टूडियो" }).click();
+  await page.getByLabel(/Local presenter token/).fill("ephemeral-test-token-value-123456");
+  await page.getByLabel(/Select approved PDF/).setInputFiles({
+    name: "sample.pdf",
+    mimeType: "application/pdf",
+    buffer: Buffer.from("%PDF-1.4\n%%EOF\n"),
+  });
+  await page.getByRole("button", { name: "Upload PDF" }).click();
+  await expect(page.getByRole("button", { name: "Generate draft" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Generate draft" }).click();
+  await expect(page.getByText(/Previously generated draft/)).toBeVisible();
+  await expect(page.getByText(/Observed:/)).toBeVisible();
+  await expect(page.getByText(/Check key symbol visually\./)).toBeVisible();
+
+  await page.getByRole("button", { name: "Generate again" }).click();
+  await expect(page.getByText(/Ready for review · Live AI draft/)).toBeVisible();
+  expect(draftBodies[0].bypassCache).toBe(false);
+  expect(draftBodies[1].bypassCache).toBe(true);
+
+  failNextDraft = true;
+  await page.getByRole("button", { name: "Generate again" }).click();
+  await expect(page.getByRole("alert")).toContainText("Simulated local timeout");
+  await expect(page.getByText(/previous draft below is still available/i)).toBeVisible();
+  await expect(page.getByText(/एक सेल दिखाई दे रहा है।/)).toBeVisible();
+});

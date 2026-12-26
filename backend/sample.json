@@ -1,0 +1,81 @@
+{
+  "id": "vidyut-demo-simple-circuit",
+  "schemaVersion": "1.0",
+  "version": "0.1.0",
+  "titleHi": "सरल विद्युत परिपथ (बंद कुंजी और एमीटर)",
+  "titleEn": "Simple Electric Circuit (Closed Key and Ammeter)",
+  "source": "SparshSTEM original demo authored for prototype testing (aligned with Class 10 Hindi Science Ch. 11 Vidyut concepts; no PDF copied).",
+  "provenance": "original_demo",
+  "overviewHi": "यह एक सरल एक-लूप श्रेणी विद्युत परिपथ है। इसमें एक सेल, बंद कुंजी, बल्ब और एमीटर चार तार संयोजनों से एक ही बंद मार्ग में जुड़े हैं। सेल बिना शॉर्ट सर्किट के बल्ब और एमीटर से होकर विद्युत धारा प्रवाहित करता है।",
+  "diagram": {
+    "id": "diagram-single-loop-circuit",
+    "titleHi": "एक-लूप बंद परिपथ आरेख",
+    "altHi": "एक बंद आयताकार लूप में विद्युत सेल, बंद कुंजी, बल्ब और एमीटर चार तार संयोजनों से श्रेणीक्रम में जुड़े हैं।",
+    "parts": [
+      {
+        "id": "cell_1",
+        "kind": "cell",
+        "nameHi": "विद्युत सेल",
+        "nameEn": "Electric cell",
+        "explanationHi": "विद्युत सेल परिपथ में विभवांतर बनाता है, जिससे बंद मार्ग में विद्युत धारा बहती है। इसमें धन (+) और ऋण (−) दो टर्मिनल होते हैं।",
+        "box": [0.08, 0.14, 0.3, 0.2]
+      },
+      {
+        "id": "key_1",
+        "kind": "switch",
+        "nameHi": "बंद कुंजी",
+        "nameEn": "Closed key",
+        "explanationHi": "बंद कुंजी परिपथ को पूरा करती है ताकि विद्युत धारा बिना रुके प्रवाहित हो सके। कुंजी खुलते ही परिपथ टूट जाता है और धारा रुक जाती है।",
+        "box": [0.62, 0.14, 0.3, 0.2]
+      },
+      {
+        "id": "bulb_1",
+        "kind": "bulb",
+        "nameHi": "विद्युत बल्ब",
+        "nameEn": "Electric bulb",
+        "explanationHi": "बल्ब इस परिपथ का लोड है। इससे होकर विद्युत धारा गुजरने पर यह विद्युत ऊर्जा को प्रकाश और थोड़ी ऊष्मा में बदलता है।",
+        "box": [0.62, 0.64, 0.3, 0.2]
+      },
+      {
+        "id": "ammeter_1",
+        "kind": "ammeter",
+        "nameHi": "एमीटर",
+        "nameEn": "Ammeter",
+        "explanationHi": "एमीटर विद्युत धारा मापता है। इसे परिपथ में हमेशा श्रेणीक्रम में जोड़ा जाता है ताकि पूरी धारा इससे होकर गुजरे और सही माप मिले।",
+        "box": [0.08, 0.64, 0.3, 0.2]
+      }
+    ],
+    "links": [
+      {
+        "id": "wire_1",
+        "fromId": "cell_1",
+        "toId": "key_1",
+        "labelHi": "तार 1: सेल से बंद कुंजी तक"
+      },
+      {
+        "id": "wire_2",
+        "fromId": "key_1",
+        "toId": "bulb_1",
+        "labelHi": "तार 2: बंद कुंजी से बल्ब तक"
+      },
+      {
+        "id": "wire_3",
+        "fromId": "bulb_1",
+        "toId": "ammeter_1",
+        "labelHi": "तार 3: बल्ब से एमीटर तक"
+      },
+      {
+        "id": "wire_4",
+        "fromId": "ammeter_1",
+        "toId": "cell_1",
+        "labelHi": "तार 4: एमीटर से वापस सेल तक"
+      }
+    ],
+    "traversal": ["cell_1", "key_1", "bulb_1", "ammeter_1"]
+  },
+  "graph": null,
+  "equation": null,
+  "practice": null,
+  "evidence": null,
+  "assets": null
+}

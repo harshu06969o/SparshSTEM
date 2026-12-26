@@ -1,0 +1,69 @@
+# Virtual environments (keep inside backend/ when created)
+.venv/
+venv/
+env/
+ENV/
+backend/.venv/
+backend/venv/
+
+# Local environment files and secrets (keep safe templates)
+.env
+.env.*
+!.env.example
+
+# Runtime data, local SQLite databases, logs, and temp files
+runtime/
+logs/
+tmp/
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Python, test, linter, and Vite/build caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.cache/
+.coverage
+coverage/
+.vite/
+frontend/.vite/
+
+# Student data (never commit real learner records)
+student_data/
+student-data/
+data/students/
+exports/students/
+
+# User and PDF uploads
+uploads/
+backend/uploads/
+*.upload
+
+# Frontend dependencies and build artifacts
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+build/
+*.egg-info/
+
+# Browser automation reports and traces
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
+traces/
+*.trace.zip
+
+# OS clutter
+.DS_Store
+Thumbs.db

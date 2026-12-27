@@ -4,74 +4,62 @@ Last updated: **2026-12-27**
 
 ## Current Stage
 
-**Accessible offline practice (`Practice.jsx`) with AI/teacher drafting, trusted arithmetic & citation checks, native radio controls, hints, remediation links, separate first-attempt vs retry scoring, and shared-phone local reset.**
-Backend (`35 passed, 1 skipped`), frontend unit (`25 passed`), Vite production build (`227ms`), and Playwright E2E (`18 passed in 1.1m`, exit `0`) are all green.
+**Optional grounded chapter tutor (`backend/tutor.py`, `frontend/Tutor.jsx`) with explicit opt-in, Unicode/alias local retrieval, claim-level citation & number checks, prompt-injection guards, rate limiting, and separate offline approved FAQ.**
+Backend (`36 passed, 1 skipped`), frontend unit (`26 passed`), Vite production build (`278ms`), and Playwright E2E (`19 passed in 30.5s`, exit `0`) are all green.
 
 ## Files Created or Updated
 
 ### Backend (`backend/`)
-- `backend/checks.py` — adds `normalize_option_text()`, `find_malformed_numbers()` (catches repeated decimals like `6..0`, `6.0.1`, `NaN`, `Infinity`, and huge exponents), `verify_practice_arithmetic()` (deterministic checks for `ohms_law_current`, `ohms_law_voltage`, `ohms_law_resistance`, `current_charge_time`), and `check_practice_items()` wired into `check_review_content()` whenever `practice` is present.
-- `backend/models.py` — adds `PracticeOption`, `PracticeRemediation`, `PracticeArithmeticCheck`, and extends `PracticeItem` (keeping legacy `{id, promptHi, answerHi}` compatible) with `concept`, `explanationHi`, `simpleExplanationHi`, `hintHi`, `options`, `correctOptionId`, `sourceRefs`, `remediation`, `equivalentItemId`, `arithmeticCheck`, `provenance`, and `bank: "practice"`. `backend/sample.json` remains untouched (`practice: null`).
-- `backend/ai.py` — adds `PracticeDraftQuestion`, `PracticeWorkedExampleDraft`, `LessonPracticeDraftContent`, `PracticeDraftRecord`, and `generate_practice_draft()` using the same loopback Ollama endpoint with reviewed evidence IDs only, strict citation checks, duplicate-choice rejection, malformed-number rejection, trusted arithmetic verification, and `1` bounded repair attempt.
-- `backend/speech.py` — updates `extract_review_audio_targets()` so rich practice items emit essential `practice_<id>` clips (prompt + explanation) and optional `practice_hint_<id>` clips.
-- `backend/store.py` — wires `"practice": content.get("practice")` in `_build_public_snapshot()`, preserves `practice` in `clone_published_pack_to_draft()`, and requires explicit `confirmedPractice` teacher sign-off in `publish_review()` whenever `content.get("practice")` is non-empty.
-- `backend/main.py` — adds Bearer-protected `POST /api/studio/reviews/{draft_id}/practice/draft` (uses `inference_semaphore` and injectable `practice_generator`) and `POST /api/studio/reviews/{draft_id}/practice/import` (validates duplicate options, answer keys, citations, malformed numbers, and arithmetic before saving a new revision).
-- `backend/test_app.py` — adds `test_practice_draft_generation_import_validation_and_publish_gate`.
+- `backend/tutor.py` *(new)* — implements rolling in-memory rate limit (`6` req / `60s`, timestamps only — learner questions are never logged or stored), NFC Unicode normalization + bilingual Hindi/English glossary alias retrieval (no vector DB or external browsing), page-linked passage/graph fact extraction, embedded-instruction line stripping (`sanitize_passage_for_prompt`), prompt-override refusal (`is_prompt_injection_query`), deterministic `I = V / R` handling (with `0 Ω` guard), direct approved fact preference, loopback Qwen synthesis with strict `TutorModelOutput` claims schema, citation allowlist validation, URL/HTML rejection, and unsupported-number rejection.
+- `backend/main.py` — adds public `POST /api/tutor` accepting strictly `{ question, packId, version }`, resolving exact immutable version (`404` on unknown pack/version), applying rate limit (`429`), running in `asyncio.to_thread` with finite timeout (`<= 30s`), and mapping AI errors honestly (`503`/`504`/`502`).
+- `backend/test_app.py` — adds `test_grounded_tutor_retrieval_citations_injection_version_and_rate_limit` covering `"एमीटर क्या मापता है?"`, outside-chapter unsupported response + suggested topics, deterministic `6 V / 3 Ω = 2 A` + `0 Ω` guard, prompt-override refusal, embedded instruction sanitization, incorrect citation rejection, extra URL rejection, unsupported number rejection, valid `live_ai_draft` synthesis, unknown version (`404`), backend AI unavailability (`503`), and rate limit (`429`).
 
 ### Frontend (`frontend/`)
-- `frontend/practiceLogic.js` *(new)* — defines `CHAPTER_11_PRACTICE_SET` (`original_demo`, `bank: "practice"`, short Hindi overview, two explanation levels, `6 V / 3 Ω = 2 A` worked example, 4 questions with component/graph_point/equation_term remediation and equivalent items), `verifyArithmeticCheck()`, `validatePracticeItem()`, local-only voluntary progress persistence, separate first-attempt vs retry scoring (`recordPracticeAttempt`, `getPracticeScoreSummary`), and `resetPracticeProgress()`.
-- `frontend/Practice.jsx` *(new)* — displays one question at a time with native `<input type="radio">` controls, separate **Check answer** button, zero countdown timer, hint request, concept replay (via shared `audioRef`), **Standard / Simple** explanation toggle, wrong-answer remediation jump + equivalent practice item button, separate first-attempt vs retry scores, shared-phone **Reset**, complete offline Hindi text, reviewed audio clip status, and distinct **Student view** status chip.
-- `frontend/api.js` — adds `generatePracticeDraft()` and `importPracticeQuestions()`.
-- `frontend/Review.jsx` — adds `#practice-section` with **Teacher edit** status chip, **Generate practice draft (local AI)** button showing distinct **Generation: live_ai_draft** chip on success (and honest failure fallback), **Copy draft into review editor**, JSON import for original teacher questions, inline editing of question/explanation, and conditional `confirmedPractice` publish-gate checkbox.
-- `frontend/App.jsx` — imports and renders `<Practice>` below `<MathStep>`.
-- `frontend/styles.css` — adds `.practice-*` and `.status-chip-*` styles (`>= 48px` touch targets, high-contrast palette).
-- `frontend/package.json` — adds `practice.test.js` to the `test` script.
-- `frontend/practice.test.js` *(new)* — tests validation (invalid keys, duplicate choices with whitespace, unsupported citations, `6..0` malformed number, division-by-zero and wrong arithmetic), separate first-attempt vs retry scoring, local reset, remediation anchors, and static safety checks (`type="radio"`, zero `dangerouslySetInnerHTML`, zero `setInterval`, zero HTTP URLs).
-- `frontend/e2e.spec.js` — adds Test 17 (no-network question, wrong answer + hint, remediation pointer, retry scoring separation, shared-phone reset) and Test 18 (distinct `Teacher edit` and `Generation: live_ai_draft` statuses inside Review workspace); scopes Test 1 `मूल डेमो` assertion to `.chapter-bar .provenance-badge`.
+- `frontend/api.js` — adds `askTutorQuestion()` sending only bounded `{ question, packId, version }` with an abort signal.
+- `frontend/Tutor.jsx` *(new)* — optional non-blocking tutor panel with explicit opt-in checkbox (default OFF), personal-details privacy warning, `autoComplete="off"`, independent `AbortController` + Cancel button, distinct status badges (`live_ai_draft`, `direct_fact`, `deterministic_fact`, `unsupported`, `refused_injection`, offline error), short source excerpts with page references, suggested reviewed topics, and a visibly separate **Approved Offline FAQ** (`लाइव AI नहीं` / `NOT live AI`).
+- `frontend/App.jsx` — imports and renders `<Tutor>` below `<Practice>`, passing active pack and exact resolved version.
+- `frontend/styles.css` — adds `.tutor-card`, `.tutor-form`, `.tutor-response-box`, `.tutor-faq-box` (dashed border), `.tutor-faq-badge`, and `.tutor-faq-answer`.
+- `frontend/package.json` — adds `tutor.test.js` to the `test` script.
+- `frontend/tutor.test.js` *(new)* — verifies explicit opt-in default, `AbortController`, privacy warning, distinct offline FAQ badge, `autoComplete="off"`, zero `localStorage`/`sessionStorage`, zero `dangerouslySetInnerHTML`, zero HTTP URLs, and zero `eval`.
+- `frontend/e2e.spec.js` — adds Test 19 verifying disabled input before opt-in, `"एमीटर क्या मापता है?"` citing `part_ammeter_1`, outside-chapter unsupported response + suggested topics, `503` backend unavailability showing honest error + offline FAQ (`लाइव AI नहीं`), and unblocked lesson reading (**पाठ शुरू करें**).
 
 ### Root Docs
-- `README.md` — updates stage banner, file tree, and plain-English explanation of `Practice.jsx`, `practiceLogic.js`, AI drafting, trusted arithmetic, and teacher sign-off.
+- `README.md` — updates stage banner, file tree, and plain-English explanation of `backend/tutor.py` and `frontend/Tutor.jsx`.
 - `STATUS.md` — records exact commands, pass/fail/skipped status, open risks, and next step.
 
 ## Commands Run and Evidence
 
 1. **Pre-change baseline checks**
-   - `Set-Location frontend; npm test` → **`22 pass, 0 fail in 4067.03ms`**.
-   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -q` → **`34 passed, 1 skipped, 1 warning in 36.58s`**.
-2. **Post-change initial run (caught `6..0` regex gap)**
-   - `Set-Location frontend; npm test` → `24 pass, 1 fail` (`MALFORMED_NUM_RE` missed `6..0`).
-   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -q` → `34 passed, 1 failed, 1 skipped` (same `MALFORMED_NUMBER_RE` miss on `6..0`).
-3. **Post-fix frontend unit, build, and backend tests**
-   - `Set-Location frontend; npm test` → **`25 pass, 0 fail in 827.36ms`**.
-   - `Set-Location frontend; npm run build` → **Pass (`227ms`)**, `dist/assets/index-KcGiTeDJ.js 422.22 kB`, `index-B7Gg1UNl.css 22.82 kB`.
-   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -q` → **`35 passed, 1 skipped, 1 warning in 14.17s`**.
-4. **Playwright E2E runs**
-   - Run 1 (`task-1219`): `16 passed, 2 failed (1.7m)` — Test 17 passed (`1.7s`); Test 1 hit `.provenance-badge` collision with Practice badge, Test 18 used `/Load fault demo/i` instead of `"Open fault demo (wrong link)"`.
-   - Run 2 (`task-1229`): `9 passed, 9 failed (1.2m)` — Test 1 passed; Playwright's managed E2E servers dropped transiently mid-Test 10 (`Failed to fetch` / `ERR_CONNECTION_REFUSED`; ~2.4 GB RAM free on host).
-   - Run 3 (`task-1236`): **`18 passed (1.1m)`**, exit `0` (all prior tests plus Tests 17 & 18 green).
+   - `Set-Location frontend; npm test` → **`25 pass, 0 fail in 259.28ms`**.
+   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -q` → **`35 passed, 1 skipped, 1 warning in 13.41s`**.
+2. **Post-change frontend unit, production build, and backend tests**
+   - `Set-Location frontend; npm test` → **`26 pass, 0 fail in 1717.41ms`**.
+   - `Set-Location frontend; npm run build` → **Pass (`278ms`)**, `dist/assets/index-BhiRy5wP.js 431.98 kB`, `index-DZq3QHXP.css 23.08 kB`.
+   - `Set-Location backend; .\.venv\Scripts\python.exe -m pytest -q` → **`36 passed, 1 skipped, 1 warning in 20.63s`**.
+3. **Playwright E2E continuous solo run (`task-1284`)**
+   - `Set-Location frontend; npm run test:e2e` → **`19 passed (30.5s)`**, exit `0`.
 
 ## Verification Status
 
 | Check | Status | Reason / Evidence |
 | --- | --- | --- |
-| Backend tests (`pytest -q`) | **Pass** | `35 passed, 1 skipped, 1 warning in 14.17s` (opt-in live Ollama smoke skipped; Starlette `httpx` deprecation warning persists). |
-| Frontend unit/regression (`npm test`) | **Pass** | `25 pass, 0 fail in 827.36ms` — invalid answer keys, duplicate options, citations, `6..0`, arithmetic, separate retry score, local reset. |
-| Production build (`npm run build`) | **Pass** | Built cleanly in `227ms` into `frontend/dist/`. |
-| Playwright E2E (`npm run test:e2e`) | **Pass** | `18 passed (1.1m)`, exit `0` — Test 17 no-network practice/hint/remediation/retry/reset & Test 18 distinct Generation/Teacher edit statuses. |
-| Live Ollama practice generation | **Skipped / Blocked** | Ollama is not installed on this machine; generation path verified with mocked HTTPX transport and Studio route tests. |
-| Hindi science reviewer validation | **Skipped / Pending human review** | Original demo practice wording, units, and audio clips still require review by a competent Hindi science reviewer before claiming accuracy. |
+| Backend tests (`pytest -q`) | **Pass** | `36 passed, 1 skipped, 1 warning in 20.63s` (opt-in live Ollama smoke skipped; Starlette `httpx` deprecation warning persists). |
+| Frontend unit/regression (`npm test`) | **Pass** | `26 pass, 0 fail in 1717.41ms` — includes `tutor.test.js` opt-in, privacy, no-storage, and offline FAQ checks. |
+| Production build (`npm run build`) | **Pass** | Built cleanly in `278ms` into `frontend/dist/`. |
+| Playwright E2E (`npm run test:e2e`) | **Pass** | `19 passed (30.5s)`, exit `0` — Test 19 verifies opt-in, ammeter query, outside chapter, `503` unavailable, offline FAQ, and unblocked reading. |
+| Live Ollama tutor synthesis | **Skipped / Blocked** | Ollama is not installed on this machine; synthesis path, citation checks, URL/number rejection, and errors verified via injectable mocks. |
+| Hindi science reviewer validation | **Skipped / Pending human review** | Offline FAQ wording, excerpts, and real-world student phrasing still need review by a competent Hindi science reviewer. |
 | Opt-in Marker+Surya / paid Sarvam / Android TalkBack | **Skipped / Blocked** | Carried over (`C:` `6.08 GB` free; `0 chars / ₹0.00` spent; no physical Android device attached). |
 
 ## Open Risks
 
-- **Low host RAM can cause transient E2E webServer drops**: Only `~2.4 GB` free physical RAM was visible during testing; closing heavy apps before running Playwright prevents `Failed to fetch` drops mid-suite.
-- **Unverified demo practice content & audio**: `CHAPTER_11_PRACTICE_SET` is `original_demo` (kept separate from evaluation banks) and needs review/recording sign-off by a competent Hindi science reviewer before classroom use.
-- **No physical Android TalkBack testing yet**: Radio group focus order, remediation jumps, and MathML/practice interaction remain untested on a real Android phone.
-- **Uncommitted edits in working tree**: Changes from the equation-explorer and practice tasks remain uncommitted (nothing auto-committed).
-- **Carried-over environment blockers**: `C:` free space (`6.08 GB`), Ollama uninstalled, Marker/Surya uninstalled, Sarvam key unset, Starlette `httpx` deprecation warning.
+- **Citation matching does not prove correctness**: Even when an AI-synthesized claim cites a valid retrieved `evidenceId`, subtle scientific phrasing errors remain possible; human review and visible source excerpts stay mandatory.
+- **In-memory rate limit resets on restart**: Rolling limits live in process memory (`6` requests / `60s` per client host) so zero learner data is written to disk.
+- **Embedded-instruction filtering is heuristic**: Line stripping plus delimited untrusted prompts lower prompt-injection risk from source passages, though no model-based guard is 100% immune.
+- **Docs pending commit**: Only `README.md` and `STATUS.md` are modified in the working tree right now (code files are already clean on `main`).
+- **Carried-over environment blockers**: `C:` free space (`6.08 GB`), Ollama uninstalled, Marker/Surya uninstalled, Sarvam key unset, no Android TalkBack device, Starlette `httpx` deprecation warning.
 
 ## Next Step
 
-1. Restart the dev servers if testing in the browser (`http://127.0.0.1:5173`), scroll to **अभ्यास प्रश्न (Practice)**, select a wrong radio choice, click **उत्तर जाँचें**, request a hint, toggle **सरल व्याख्या**, retry with the right choice to confirm first-attempt score stays separate from retries, and press **प्रगति रीसेट करें (साझा फ़ोन)**.
-2. In Teacher Studio (when enabled), open the fault demo to see **Teacher edit**, test generating or importing original teacher practice questions, and verify **confirmedPractice** sign-off gates publishing.
-3. Share your next prompt when ready.
+1. Restart the dev servers if testing in the browser (`http://127.0.0.1:5173`), scroll to **वैकल्पिक अध्याय ट्यूटर**, opt in, ask **`एमीटर क्या मापता है?`** and an out-of-chapter question, open an **Approved Offline FAQ** item, and confirm lesson reading works even if the tutor fails.
+2. Share your next prompt when ready.

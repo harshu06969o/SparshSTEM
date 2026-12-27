@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -295,6 +296,258 @@ def evaluate_simple_loop_eligibility(
     }
 
 
+MALFORMED_NUMBER_RE = re.compile(
+    r"(?:\d+\.{2,}\d*|\d+\.\d+\.\d+|\b\d+[eE][+-]?\d{3,}\b|\bNaN\b|\bInfinity\b|-Infinity)",
+    re.IGNORECASE,
+)
+
+SUPPORTED_ARITHMETIC_FORMS = frozenset(
+    {
+        "ohms_law_current",
+        "ohms_law_voltage",
+        "ohms_law_resistance",
+        "current_charge_time",
+    }
+)
+
+
+def normalize_option_text(text: str) -> str:
+    """Normalize option strings so visually identical duplicate choices are caught."""
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFC", text or "")).strip().casefold()
+
+
+def find_malformed_numbers(text: str) -> list[str]:
+    """Flag obvious malformed numeric tokens such as 6..0, NaN, Infinity, or huge exponents."""
+    return MALFORMED_NUMBER_RE.findall(text or "")
+
+
+def verify_practice_arithmetic(
+    form: str,
+    operand_a: float,
+    operand_b: float,
+    expected_value: float,
+    tolerance: float = 1e-5,
+) -> float:
+    """Check supported Class 10 Vidyut arithmetic deterministically using trusted code."""
+    if form not in SUPPORTED_ARITHMETIC_FORMS:
+        raise ValueError(f"Unsupported arithmetic check form '{form}'.")
+    if not (
+        is_finite_number(operand_a)
+        and is_finite_number(operand_b)
+        and is_finite_number(expected_value)
+    ):
+        raise ValueError("Arithmetic operands and expectedValue must be finite numbers.")
+
+    if form == "ohms_law_current":
+        if operand_b <= 0:
+            raise ValueError("Resistance (R) must be greater than zero ohms.")
+        computed = operand_a / operand_b
+    elif form == "ohms_law_voltage":
+        if operand_b < 0:
+            raise ValueError("Resistance (R) cannot be negative.")
+        computed = operand_a * operand_b
+    elif form == "ohms_law_resistance":
+        if operand_b <= 0:
+            raise ValueError("Current (I) must be greater than zero amperes.")
+        computed = operand_a / operand_b
+    else:  # current_charge_time
+        if operand_b <= 0:
+            raise ValueError("Time (t) must be greater than zero seconds.")
+        computed = operand_a / operand_b
+
+    if abs(computed - expected_value) > tolerance:
+        raise ValueError(
+            f"Expected value {expected_value} disagrees with trusted computation {round(computed, 6)} for '{form}'."
+        )
+    return round(computed, 6)
+
+
+def check_practice_items(
+    items: Sequence[Mapping[str, Any]],
+    allowed_evidence_refs: Sequence[str] | None = None,
+) -> list[dict[str, str]]:
+    """Validate draft or teacher-imported practice items and return field-linked issues."""
+    issues: list[dict[str, str]] = []
+    allowed_set = set(allowed_evidence_refs) if allowed_evidence_refs is not None else None
+    seen_ids: set[str] = set()
+
+    for index, item in enumerate(items):
+        qid = str(item.get("id", "")).strip()
+        anchor = qid or f"q_idx_{index}"
+        field_base = f"practice:{anchor}"
+
+        if not is_stable_id(qid):
+            issues.append(
+                _issue(
+                    "invalid_practice_id",
+                    "error",
+                    "practice-section",
+                    anchor,
+                    f"Practice item #{index + 1} ID '{qid}' must be an ASCII ID.",
+                )
+            )
+        elif qid in seen_ids:
+            issues.append(
+                _issue(
+                    "duplicate_practice_id",
+                    "error",
+                    field_base,
+                    anchor,
+                    f"Duplicate practice question ID '{qid}'.",
+                )
+            )
+        else:
+            seen_ids.add(qid)
+
+        prompt_hi = str(item.get("promptHi") or item.get("questionHi") or "").strip()
+        if not prompt_hi:
+            issues.append(
+                _issue("missing_practice_prompt", "error", field_base, anchor, f"Practice item '{anchor}' needs a question.")
+            )
+        else:
+            bad_nums = find_malformed_numbers(prompt_hi)
+            if bad_nums:
+                issues.append(
+                    _issue(
+                        "malformed_number",
+                        "error",
+                        field_base,
+                        anchor,
+                        f"Practice item '{anchor}' contains malformed number(s): {', '.join(bad_nums)}.",
+                    )
+                )
+
+        options = item.get("options")
+        correct_id = item.get("correctOptionId")
+        if options is not None:
+            if not isinstance(options, list) or len(options) < 2 or len(options) > 4:
+                issues.append(
+                    _issue(
+                        "invalid_option_count",
+                        "error",
+                        field_base,
+                        anchor,
+                        f"Practice item '{anchor}' must provide between 2 and 4 unambiguous options.",
+                    )
+                )
+            else:
+                opt_ids: set[str] = set()
+                opt_texts: set[str] = set()
+                for opt in options:
+                    oid = str(opt.get("id", "")).strip()
+                    otext = str(opt.get("textHi", "")).strip()
+                    if not is_stable_id(oid):
+                        issues.append(
+                            _issue("invalid_option_id", "error", field_base, anchor, f"Option ID '{oid}' in '{anchor}' must be ASCII.")
+                        )
+                    elif oid in opt_ids:
+                        issues.append(
+                            _issue("duplicate_option_id", "error", field_base, anchor, f"Duplicate option ID '{oid}' in '{anchor}'.")
+                        )
+                    else:
+                        opt_ids.add(oid)
+
+                    norm_text = normalize_option_text(otext)
+                    if not norm_text:
+                        issues.append(
+                            _issue("empty_option_text", "error", field_base, anchor, f"Option '{oid}' in '{anchor}' cannot be empty.")
+                        )
+                    elif norm_text in opt_texts:
+                        issues.append(
+                            _issue("duplicate_option_text", "error", field_base, anchor, f"Duplicate choice text '{otext}' in '{anchor}'.")
+                        )
+                    else:
+                        opt_texts.add(norm_text)
+
+                    bad_opt_nums = find_malformed_numbers(otext)
+                    if bad_opt_nums:
+                        issues.append(
+                            _issue(
+                                "malformed_number",
+                                "error",
+                                field_base,
+                                anchor,
+                                f"Option '{oid}' in '{anchor}' contains malformed number(s): {', '.join(bad_opt_nums)}.",
+                            )
+                        )
+
+                if not correct_id or str(correct_id).strip() not in opt_ids:
+                    issues.append(
+                        _issue(
+                            "invalid_answer_key",
+                            "error",
+                            field_base,
+                            anchor,
+                            f"Practice item '{anchor}' answer key '{correct_id}' does not match any option ID.",
+                        )
+                    )
+        elif correct_id is not None:
+            issues.append(
+                _issue(
+                    "invalid_answer_key",
+                    "error",
+                    field_base,
+                    anchor,
+                    f"Practice item '{anchor}' sets correctOptionId without options.",
+                )
+            )
+
+        explanation = str(item.get("explanationHi") or "").strip()
+        if explanation:
+            bad_exp_nums = find_malformed_numbers(explanation)
+            if bad_exp_nums:
+                issues.append(
+                    _issue(
+                        "malformed_number",
+                        "error",
+                        field_base,
+                        anchor,
+                        f"Explanation in '{anchor}' contains malformed number(s): {', '.join(bad_exp_nums)}.",
+                    )
+                )
+
+        source_refs = item.get("sourceRefs")
+        if allowed_set is not None and source_refs is not None:
+            if len(source_refs) == 0:
+                issues.append(
+                    _issue("missing_source_ref", "error", field_base, anchor, f"Practice item '{anchor}' needs at least one reviewed source ID.")
+                )
+            else:
+                bad_refs = [ref for ref in source_refs if ref not in allowed_set]
+                if bad_refs:
+                    issues.append(
+                        _issue(
+                            "unsupported_citation",
+                            "error",
+                            field_base,
+                            anchor,
+                            f"Practice item '{anchor}' cites unsupported source ID(s): {', '.join(bad_refs)}.",
+                        )
+                    )
+
+        arith = item.get("arithmeticCheck")
+        if isinstance(arith, Mapping):
+            try:
+                verify_practice_arithmetic(
+                    form=str(arith.get("form", "")),
+                    operand_a=arith.get("operandA"),
+                    operand_b=arith.get("operandB"),
+                    expected_value=arith.get("expectedValue"),
+                )
+            except (ValueError, TypeError) as exc:
+                issues.append(
+                    _issue(
+                        "arithmetic_mismatch",
+                        "error",
+                        field_base,
+                        anchor,
+                        f"Practice item '{anchor}' arithmetic check failed: {exc}",
+                    )
+                )
+
+    return issues
+
+
 def check_review_content(
     content: Mapping[str, Any],
     allowed_evidence_refs: Sequence[str] | None = None,
@@ -480,6 +733,14 @@ def check_review_content(
                     f"Unresolved item must be resolved before publish: {item}",
                 )
             )
+
+    practice_items = content.get("practice")
+    if isinstance(practice_items, list) and practice_items:
+        # Include reviewed part/connection IDs alongside page/crop evidence refs for practice citations.
+        practice_allowed_refs: list[str] | None = None
+        if allowed_evidence_refs is not None:
+            practice_allowed_refs = list(allowed_evidence_refs) + sorted(valid_part_ids) + sorted(seen_conn_ids)
+        issues.extend(check_practice_items(practice_items, allowed_evidence_refs=practice_allowed_refs))
 
     simple_loop = evaluate_simple_loop_eligibility(parts, connections)
     blocking_count = sum(1 for item in issues if item["severity"] == "error")

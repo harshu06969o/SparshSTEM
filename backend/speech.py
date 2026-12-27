@@ -245,6 +245,24 @@ def extract_review_audio_targets(
             targets.append(
                 _make_target("equation", "equation", eq_text, essential=True, pack_version=pack_version)
             )
+        # Emit per-node reviewable Hindi clip targets when a structured expression tree is present.
+        tree = equation.get("tree")
+        if isinstance(tree, dict):
+            seen_eq_ids: set[str] = set()
+            for node in _iter_math_tree_nodes(tree):
+                nid = str(node.get("id") or "").strip()
+                n_text = normalize_spoken_text(str(node.get("spokenHi") or ""))
+                if is_stable_id(nid) and nid not in seen_eq_ids and n_text:
+                    seen_eq_ids.add(nid)
+                    targets.append(
+                        _make_target(
+                            f"eq_{nid}",
+                            "equation_term",
+                            n_text,
+                            essential=False,
+                            pack_version=pack_version,
+                        )
+                    )
 
     graph = content.get("graph")
     if isinstance(graph, dict):
@@ -264,13 +282,41 @@ def extract_review_audio_targets(
     if isinstance(practice_items, list):
         for item in practice_items:
             qid = str(item.get("id") or "").strip()
-            q_text = normalize_spoken_text(f"{item.get('promptHi', '')} {item.get('answerHi', '')}")
+            prompt = str(item.get("promptHi") or item.get("questionHi") or "").strip()
+            explanation = str(item.get("explanationHi") or item.get("answerHi") or "").strip()
+            q_text = normalize_spoken_text(f"{prompt} {explanation}")
             if is_stable_id(qid) and q_text:
                 targets.append(
                     _make_target(f"practice_{qid}", "practice", q_text, essential=True, pack_version=pack_version)
                 )
+            hint = normalize_spoken_text(str(item.get("hintHi") or ""))
+            if is_stable_id(qid) and hint:
+                targets.append(
+                    _make_target(
+                        f"practice_hint_{qid}",
+                        "practice_hint",
+                        hint,
+                        essential=False,
+                        pack_version=pack_version,
+                    )
+                )
 
     return targets
+
+
+def _iter_math_tree_nodes(root: dict[str, Any], max_depth: int = 8) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    stack: list[tuple[dict[str, Any], int]] = [(root, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, dict) or depth > max_depth:
+            continue
+        collected.append(node)
+        for key in ("subscript", "exponent", "base", "denominator", "numerator", "right", "left"):
+            child = node.get(key)
+            if isinstance(child, dict):
+                stack.append((child, depth + 1))
+    return collected
 
 
 def _make_target(

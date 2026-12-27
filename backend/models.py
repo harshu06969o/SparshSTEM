@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from checks import (
     check_graph_and_traversal,
+    find_malformed_numbers,
     is_finite_number,
     is_stable_id,
+    normalize_option_text,
     validate_normalized_box,
+    verify_practice_arithmetic,
 )
 
 # Reject unexpected keys so typos in lesson pack JSON fail loudly during validation.
@@ -205,21 +209,332 @@ class GraphSection(BaseModel):
         return self
 
 
+MathNodeType = Literal[
+    "equation",
+    "binary",
+    "fraction",
+    "power",
+    "subscript",
+    "symbol",
+    "number",
+]
+
+MathOperator = Literal["=", "×", "+", "−"]
+
+MAX_MATH_TREE_DEPTH = 8
+MAX_MATH_TREE_NODES = 40
+_SAFE_MATH_SYMBOL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,5}$")
+_UNSAFE_MARKUP_RE = re.compile(r"<\s*script\b|\bon[a-z]+\s*=|javascript\s*:", re.IGNORECASE)
+
+
+class EquationTerm(BaseModel):
+    model_config = STRICT_CONFIG
+
+    symbol: str = Field(min_length=1, max_length=12)
+    nameHi: str = Field(min_length=1)
+    nameEn: str = Field(min_length=1)
+    meaningHi: str = Field(min_length=1)
+    meaningEn: str = Field(min_length=1)
+    unitHi: str = Field(min_length=1)
+    unitEn: str = Field(min_length=1)
+
+
+class MathNode(BaseModel):
+    model_config = STRICT_CONFIG
+
+    id: str = Field(min_length=1)
+    nodeType: MathNodeType
+    labelHi: str = Field(min_length=1)
+    labelEn: str = Field(min_length=1)
+    spokenHi: str = Field(min_length=1)
+    unitHi: str | None = None
+    unitEn: str | None = None
+    meaningHi: str | None = None
+    meaningEn: str | None = None
+    operator: MathOperator | None = None
+    symbol: str | None = None
+    value: float | None = None
+    left: MathNode | None = None
+    right: MathNode | None = None
+    numerator: MathNode | None = None
+    denominator: MathNode | None = None
+    base: MathNode | None = None
+    exponent: MathNode | None = None
+    subscript: MathNode | None = None
+
+    @field_validator("id")
+    @classmethod
+    def validate_node_id(cls, value: str) -> str:
+        if not is_stable_id(value):
+            raise ValueError(f"Math node ID '{value}' must be a language-independent ASCII ID.")
+        return value
+
+    @field_validator("value")
+    @classmethod
+    def validate_finite_value(cls, value: float | None) -> float | None:
+        if value is not None and not is_finite_number(value):
+            raise ValueError("Math number node value must be finite.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_allowlisted_shape(self) -> MathNode:
+        all_fields = {
+            "operator": self.operator,
+            "symbol": self.symbol,
+            "value": self.value,
+            "left": self.left,
+            "right": self.right,
+            "numerator": self.numerator,
+            "denominator": self.denominator,
+            "base": self.base,
+            "exponent": self.exponent,
+            "subscript": self.subscript,
+        }
+        required_by_type: dict[str, set[str]] = {
+            "equation": {"operator", "left", "right"},
+            "binary": {"operator", "left", "right"},
+            "fraction": {"numerator", "denominator"},
+            "power": {"base", "exponent"},
+            "subscript": {"base", "subscript"},
+            "symbol": {"symbol"},
+            "number": {"value"},
+        }
+        required = required_by_type[self.nodeType]
+        for key, val in all_fields.items():
+            if key in required and val is None:
+                raise ValueError(f"Math node '{self.id}' ({self.nodeType}) requires '{key}'.")
+            if key not in required and val is not None:
+                raise ValueError(f"Math node '{self.id}' ({self.nodeType}) forbids field '{key}'.")
+
+        if self.nodeType == "equation" and self.operator != "=":
+            raise ValueError("Equation root node operator must be '='.")
+        if self.nodeType == "binary" and self.operator not in ("×", "+", "−"):
+            raise ValueError("Binary operator must be one of '×', '+', or '−'.")
+        if self.nodeType == "symbol" and not _SAFE_MATH_SYMBOL_RE.match(self.symbol or ""):
+            raise ValueError(f"Invalid math symbol '{self.symbol}'.")
+        return self
+
+
+MathNode.model_rebuild()
+
+
+def _validate_math_tree_bounds(root: MathNode) -> None:
+    seen_ids: set[str] = set()
+    node_count = 0
+
+    def walk(node: MathNode, depth: int) -> None:
+        nonlocal node_count
+        if depth > MAX_MATH_TREE_DEPTH:
+            raise ValueError(f"Math expression tree exceeds max depth {MAX_MATH_TREE_DEPTH}.")
+        node_count += 1
+        if node_count > MAX_MATH_TREE_NODES:
+            raise ValueError(f"Math expression tree exceeds max nodes {MAX_MATH_TREE_NODES}.")
+        if node.id in seen_ids:
+            raise ValueError(f"Duplicate math node ID '{node.id}'.")
+        seen_ids.add(node.id)
+        for child in (
+            node.left,
+            node.right,
+            node.numerator,
+            node.denominator,
+            node.base,
+            node.exponent,
+            node.subscript,
+        ):
+            if child is not None:
+                walk(child, depth + 1)
+
+    walk(root, 1)
+
+
+class EquationWorkedExample(BaseModel):
+    model_config = STRICT_CONFIG
+
+    titleHi: str = Field(min_length=1)
+    titleEn: str = Field(min_length=1)
+    voltageV: float
+    resistanceOhm: float
+    expectedCurrentA: float
+    summaryHi: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_ohms_law_arithmetic(self) -> EquationWorkedExample:
+        if not (
+            is_finite_number(self.voltageV)
+            and is_finite_number(self.resistanceOhm)
+            and is_finite_number(self.expectedCurrentA)
+        ):
+            raise ValueError("Worked example values must be finite numbers.")
+        if self.resistanceOhm <= 0:
+            raise ValueError("Resistance must be greater than zero ohms.")
+        computed = self.voltageV / self.resistanceOhm
+        if abs(computed - self.expectedCurrentA) > 1e-6:
+            raise ValueError(
+                f"Expected current {self.expectedCurrentA} A disagrees with {self.voltageV} V / {self.resistanceOhm} Ω = {computed}."
+            )
+        return self
+
+
 class EquationSection(BaseModel):
     model_config = STRICT_CONFIG
 
     titleHi: str = Field(min_length=1)
-    # Stored as structured text; never inject unvalidated markup directly into the DOM.
-    mathml: str = Field(min_length=1)
+    # Kept optional when a validated expression tree supplies safe MathML on the client.
+    # Never inject raw model-generated markup directly into the DOM.
+    mathml: str | None = None
     spokenHi: str = Field(min_length=1)
+    id: str | None = None
+    titleEn: str | None = None
+    plainText: str | None = None
+    source: str | None = None
+    sourceRef: str | None = None
+    provenance: ProvenanceLabel = "original_demo"
+    tree: MathNode | None = None
+    terms: list[EquationTerm] | None = None
+    workedExample: EquationWorkedExample | None = None
+    pronunciationNoteHi: str | None = None
+
+    @field_validator("id")
+    @classmethod
+    def validate_equation_id(cls, value: str | None) -> str | None:
+        if value is not None and not is_stable_id(value):
+            raise ValueError(f"Equation ID '{value}' must be a language-independent ASCII ID.")
+        return value
+
+    @field_validator("mathml")
+    @classmethod
+    def reject_unsafe_mathml_text(cls, value: str | None) -> str | None:
+        if value is not None:
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("mathml text cannot be empty when supplied.")
+            if _UNSAFE_MARKUP_RE.search(stripped):
+                raise ValueError("Unsafe markup rejected inside equation mathml text.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_equation_source(self) -> EquationSection:
+        if self.tree is None and not self.mathml:
+            raise ValueError("EquationSection requires either a validated expression 'tree' or 'mathml' text.")
+        if self.tree is not None:
+            _validate_math_tree_bounds(self.tree)
+        return self
+
+
+class PracticeOption(BaseModel):
+    model_config = STRICT_CONFIG
+
+    id: str = Field(min_length=1, max_length=40)
+    textHi: str = Field(min_length=1, max_length=240)
+
+    @field_validator("id")
+    @classmethod
+    def validate_option_id(cls, value: str) -> str:
+        if not is_stable_id(value):
+            raise ValueError(f"Practice option ID '{value}' must be an ASCII ID.")
+        return value
+
+    @field_validator("textHi")
+    @classmethod
+    def reject_unsafe_option_text(cls, value: str) -> str:
+        if _UNSAFE_MARKUP_RE.search(value):
+            raise ValueError("Unsafe markup rejected in practice option text.")
+        bad = find_malformed_numbers(value)
+        if bad:
+            raise ValueError(f"Malformed number(s) in practice option: {', '.join(bad)}.")
+        return value
+
+
+class PracticeRemediation(BaseModel):
+    model_config = STRICT_CONFIG
+
+    targetKind: Literal["component", "graph_point", "equation_term"]
+    targetId: str = Field(min_length=1, max_length=64)
+    targetLabelHi: str = Field(min_length=1, max_length=120)
+    guidanceHi: str = Field(min_length=1, max_length=320)
+
+
+class PracticeArithmeticCheck(BaseModel):
+    model_config = STRICT_CONFIG
+
+    form: Literal[
+        "ohms_law_current",
+        "ohms_law_voltage",
+        "ohms_law_resistance",
+        "current_charge_time",
+    ]
+    operandA: float
+    operandB: float
+    expectedValue: float
+    unit: str = Field(min_length=1, max_length=24)
+
+    @model_validator(mode="after")
+    def verify_expected_value(self) -> PracticeArithmeticCheck:
+        verify_practice_arithmetic(self.form, self.operandA, self.operandB, self.expectedValue)
+        return self
 
 
 class PracticeItem(BaseModel):
     model_config = STRICT_CONFIG
 
-    id: str = Field(min_length=1)
-    promptHi: str = Field(min_length=1)
-    answerHi: str = Field(min_length=1)
+    id: str = Field(min_length=1, max_length=64)
+    promptHi: str = Field(min_length=1, max_length=500)
+    answerHi: str = Field(min_length=1, max_length=300)
+    # Optional rich practice fields keep existing simple {id, promptHi, answerHi} packs valid.
+    concept: str | None = Field(default=None, max_length=80)
+    explanationHi: str | None = Field(default=None, max_length=600)
+    simpleExplanationHi: str | None = Field(default=None, max_length=500)
+    hintHi: str | None = Field(default=None, max_length=400)
+    options: list[PracticeOption] | None = None
+    correctOptionId: str | None = Field(default=None, max_length=40)
+    sourceRefs: list[str] | None = None
+    remediation: PracticeRemediation | None = None
+    equivalentItemId: str | None = Field(default=None, max_length=64)
+    arithmeticCheck: PracticeArithmeticCheck | None = None
+    provenance: ProvenanceLabel = "original_demo"
+    bank: Literal["practice"] = "practice"
+
+    @field_validator("id")
+    @classmethod
+    def validate_practice_id(cls, value: str) -> str:
+        if not is_stable_id(value):
+            raise ValueError(f"Practice item ID '{value}' must be an ASCII ID.")
+        return value
+
+    @field_validator("promptHi", "answerHi", "explanationHi", "simpleExplanationHi", "hintHi")
+    @classmethod
+    def reject_unsafe_or_malformed(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if _UNSAFE_MARKUP_RE.search(value):
+            raise ValueError("Unsafe markup rejected inside practice text.")
+        bad = find_malformed_numbers(value)
+        if bad:
+            raise ValueError(f"Malformed number(s) in practice text: {', '.join(bad)}.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_options_and_answer_key(self) -> PracticeItem:
+        if self.options is not None:
+            if len(self.options) < 2 or len(self.options) > 4:
+                raise ValueError("Practice item requires between 2 and 4 unambiguous options.")
+            seen_ids: set[str] = set()
+            seen_texts: set[str] = set()
+            for opt in self.options:
+                if opt.id in seen_ids:
+                    raise ValueError(f"Duplicate option ID '{opt.id}' in practice item '{self.id}'.")
+                seen_ids.add(opt.id)
+                norm = normalize_option_text(opt.textHi)
+                if norm in seen_texts:
+                    raise ValueError(f"Duplicate option text '{opt.textHi}' in practice item '{self.id}'.")
+                seen_texts.add(norm)
+            if not self.correctOptionId or self.correctOptionId not in seen_ids:
+                raise ValueError(
+                    f"Practice item '{self.id}' answer key '{self.correctOptionId}' is not a valid option ID."
+                )
+        elif self.correctOptionId is not None:
+            raise ValueError("correctOptionId requires options to be provided.")
+        return self
 
 
 class EvidenceItem(BaseModel):

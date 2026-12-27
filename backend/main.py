@@ -29,13 +29,25 @@ from ai import (
     ModelTimeoutError,
     OllamaRequestError,
     OversizedOutputError,
+    PracticeDraftRecord,
     StudioDraftRecord,
     UnsupportedModelError,
+    generate_practice_draft,
     generate_studio_draft,
     lookup_ollama_model_digest,
     normalize_context_text,
 )
-from models import HealthResponse, LessonPack, PackSummary, PublishedVersionInfo
+from checks import check_practice_items
+from models import HealthResponse, LessonPack, PackSummary, PracticeItem, PublishedVersionInfo
+from tutor import (
+    DEFAULT_TUTOR_TIMEOUT_SECONDS,
+    MAX_QUESTION_CHARS,
+    RateLimitExceededError,
+    TutorModelOutput,
+    TutorResponse,
+    answer_tutor_question,
+    check_tutor_rate_limit,
+)
 from ocr import OCRPageResult, run_marker_ocr_for_page
 from speech import (
     DEFAULT_AUDIO_CODEC,
@@ -212,6 +224,30 @@ class AudioClipReviewRequest(BaseModel):
     note: str = Field(default="", max_length=300)
 
 
+class PracticeDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    modelTag: str | None = Field(default=None, max_length=48)
+
+
+class PracticeImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expectedRevision: int = Field(ge=1)
+    actorRole: str = "teacher_reviewer"
+    summary: str = Field(default="Imported original teacher practice questions.", max_length=300)
+    questions: list[dict] = Field(min_length=1, max_length=12)
+
+
+class TutorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Bounded typed question only; never logged or persisted.
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+    packId: str = Field(min_length=1, max_length=80)
+    version: int = Field(ge=1)
+
+
 def load_lesson_packs(fixture_paths: list[Path]) -> dict[str, LessonPack]:
     """Load and strictly validate each JSON fixture file, keyed by pack ID."""
     packs: dict[str, LessonPack] = {}
@@ -320,6 +356,7 @@ def _build_studio_router(
     model_digest_lookup: Callable[[str], tuple[str | None, str]],
     ocr_runner: Callable[[Path, int], OCRPageResult],
     tts_synthesizer: Callable[..., dict],
+    practice_generator: Callable[..., PracticeDraftRecord],
 ) -> APIRouter:
     # Native FastAPI max_body_size rejects oversized uploads before multipart buffering.
     router = APIRouter(prefix="/api/studio", max_body_size=MAX_REQUEST_BYTES)
@@ -631,6 +668,101 @@ def _build_studio_router(
         except StoreError as exc:
             raise _map_store_error(exc) from exc
 
+    @router.post(
+        "/reviews/{draft_id}/practice/draft",
+        dependencies=[Depends(require_studio_bearer)],
+    )
+    async def post_practice_draft(draft_id: str, body: PracticeDraftRequest) -> dict:
+        try:
+            review = get_review(draft_id, db_path=db_path)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+        content = review["content"]
+        source = review["source"]
+        base_refs = list(source.get("allowedEvidenceRefs") or [])
+        part_ids = [str(p.get("id")) for p in (content.get("parts") or []) if p.get("id")]
+        conn_ids = [str(c.get("id")) for c in (content.get("connections") or []) if c.get("id")]
+        allowed_refs = list(dict.fromkeys([*base_refs, *part_ids, *conn_ids]))
+        if not allowed_refs:
+            raise HTTPException(
+                status_code=422,
+                detail="No reviewed evidence IDs exist on this draft yet.",
+            )
+
+        reviewed_evidence = {
+            "overviewHi": content.get("overviewHi", ""),
+            "parts": content.get("parts", []),
+            "connections": content.get("connections", []),
+            **({"graph": content["graph"]} if content.get("graph") else {}),
+            **({"equation": content["equation"]} if content.get("equation") else {}),
+        }
+        model_tag = (
+            body.modelTag.strip()
+            if body.modelTag and body.modelTag.strip()
+            else os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL_TAG)
+        )
+        timeout_val = float(os.environ.get("OLLAMA_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS))
+
+        async with inference_semaphore:
+            try:
+                record = await asyncio.to_thread(
+                    practice_generator,
+                    reviewed_evidence=reviewed_evidence,
+                    allowed_evidence_refs=allowed_refs,
+                    model_tag=model_tag,
+                    timeout_seconds=timeout_val,
+                )
+            except LocalAIError as exc:
+                raise _map_ai_error(exc) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return record.model_dump()
+
+    @router.post(
+        "/reviews/{draft_id}/practice/import",
+        dependencies=[Depends(require_studio_bearer)],
+    )
+    def post_practice_import(draft_id: str, body: PracticeImportRequest) -> dict:
+        try:
+            review = get_review(draft_id, db_path=db_path)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+        content = dict(review["content"])
+        base_refs = list(review["source"].get("allowedEvidenceRefs") or [])
+        part_ids = [str(p.get("id")) for p in (content.get("parts") or []) if p.get("id")]
+        conn_ids = [str(c.get("id")) for c in (content.get("connections") or []) if c.get("id")]
+        allowed_refs = list(dict.fromkeys([*base_refs, *part_ids, *conn_ids]))
+
+        issues = check_practice_items(body.questions, allowed_evidence_refs=allowed_refs)
+        if issues:
+            raise HTTPException(
+                status_code=422,
+                detail="; ".join(item["message"] for item in issues),
+            )
+
+        validated_items: list[dict] = []
+        for raw_item in body.questions:
+            try:
+                parsed = PracticeItem.model_validate(raw_item)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            validated_items.append(parsed.model_dump())
+
+        content["practice"] = validated_items
+        try:
+            return save_review_revision(
+                draft_id=draft_id,
+                expected_revision=body.expectedRevision,
+                content=content,
+                actor_role=body.actorRole,
+                summary=body.summary,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
     @router.get("/audio/targets/{draft_id}", dependencies=[Depends(require_studio_bearer)])
     def get_audio_targets(draft_id: str) -> dict:
         try:
@@ -834,6 +966,8 @@ def create_app(
     model_digest_lookup: Callable[[str], tuple[str | None, str]] | None = None,
     ocr_runner: Callable[[Path, int], OCRPageResult] | None = None,
     tts_synthesizer: Callable[..., dict] | None = None,
+    practice_generator: Callable[..., PracticeDraftRecord] | None = None,
+    tutor_synthesizer: Callable[..., TutorModelOutput] | None = None,
 ) -> FastAPI:
     paths = [SAMPLE_PACK_PATH] if fixture_paths is None else fixture_paths
     # Fail fast during startup if a fixture has bad boxes, broken links, or bad traversal.
@@ -930,6 +1064,48 @@ def create_app(
             },
         )
 
+    @application.post("/api/tutor", response_model=TutorResponse)
+    async def post_tutor_question(body: TutorRequest, request: Request) -> TutorResponse:
+        client_key = request.client.host if request.client else "unknown"
+        try:
+            check_tutor_rate_limit(client_key)
+        except RateLimitExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+        # Resolve strictly the requested pack ID and immutable version (404 on unknown).
+        demo_pack = packs.get(body.packId)
+        if demo_pack is not None:
+            if body.version != 1:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Version {body.version} not found for lesson pack '{body.packId}'.",
+                )
+            resolved_pack = demo_pack
+        else:
+            try:
+                resolved_pack = get_published_pack(
+                    body.packId, version=body.version, db_path=target_db
+                )
+            except StoreError as exc:
+                raise _map_store_error(exc) from exc
+
+        model_tag = os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL_TAG)
+        timeout_val = min(
+            float(os.environ.get("TUTOR_TIMEOUT_SECONDS", DEFAULT_TUTOR_TIMEOUT_SECONDS)),
+            30.0,
+        )
+        try:
+            return await asyncio.to_thread(
+                answer_tutor_question,
+                question=body.question,
+                pack=resolved_pack,
+                model_tag=model_tag,
+                timeout_seconds=timeout_val,
+                synthesizer=tutor_synthesizer,
+            )
+        except LocalAIError as exc:
+            raise _map_ai_error(exc) from exc
+
     # Authoring routes stay completely disabled unless explicitly opted in with a strong token.
     enabled_val = os.environ.get("STUDIO_ENABLED") if studio_enabled is None else studio_enabled
     token_val = os.environ.get("STUDIO_TOKEN") if studio_token is None else studio_token
@@ -956,6 +1132,9 @@ def create_app(
             else (lambda pdf_path, page_num: run_marker_ocr_for_page(pdf_path, page_num))
         )
         active_tts = synthesize_with_sarvam if tts_synthesizer is None else tts_synthesizer
+        active_practice_gen = (
+            generate_practice_draft if practice_generator is None else practice_generator
+        )
         application.include_router(
             _build_studio_router(
                 token_val.strip(),
@@ -966,6 +1145,7 @@ def create_app(
                 digest_fn,
                 active_ocr_runner,
                 active_tts,
+                active_practice_gen,
             )
         )
 

@@ -209,3 +209,39 @@ export function reviewStagedAudioClip(clipRecordId, payload, token) {
     body: JSON.stringify(payload),
   });
 }
+
+export function generatePracticeDraft(draftId, payload, token) {
+  return requestJson(`/api/studio/reviews/${encodeURIComponent(draftId)}/practice/draft`, {
+    method: "POST",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function importPracticeQuestions(draftId, payload, token) {
+  return requestJson(`/api/studio/reviews/${encodeURIComponent(draftId)}/practice/import`, {
+    method: "POST",
+    headers: {
+      ...bearerHeader(token),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function askTutorQuestion(payload, signal) {
+  // Public grounded tutor call sends only bounded question, packId, and integer version.
+  return requestJson("/api/tutor", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      question: payload.question,
+      packId: payload.packId,
+      version: payload.version,
+    }),
+    signal,
+  });
+}

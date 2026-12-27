@@ -4,7 +4,9 @@ import {
   clonePackToDraft,
   fetchAudioTargets,
   fetchStudioReview,
+  generatePracticeDraft,
   importHumanAudioClip,
+  importPracticeQuestions,
   publishStudioReview,
   revertPublishedPackLatest,
   reviewStagedAudioClip,
@@ -20,6 +22,7 @@ const EMPTY_CHECKLIST = {
   confirmedRelationships: false,
   confirmedWirePaths: false,
   confirmedExplanations: false,
+  confirmedPractice: false,
 };
 
 function focusAnchor(fieldId) {
@@ -44,6 +47,9 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
   const [newUnresolved, setNewUnresolved] = useState("");
   const [audioData, setAudioData] = useState(null);
   const [polyDrafts, setPolyDrafts] = useState({});
+  const [practiceDraftRecord, setPracticeDraftRecord] = useState(null);
+  const [practiceImportText, setPracticeImportText] = useState("");
+  const [practiceStatus, setPracticeStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
@@ -58,7 +64,13 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
     canPublish: false,
     simpleLoop: { simulationEligible: false, viewMode: "accessible_list_only", reasons: [], ruleNote: "" },
   };
-  const allConfirmed = Object.values(checklist).every(Boolean);
+  const hasPracticeItems = Array.isArray(draftContent.practice) && draftContent.practice.length > 0;
+  const allConfirmed =
+    checklist.confirmedLabels &&
+    checklist.confirmedRelationships &&
+    checklist.confirmedWirePaths &&
+    checklist.confirmedExplanations &&
+    (!hasPracticeItems || checklist.confirmedPractice);
   const isDirty = JSON.stringify(draftContent) !== JSON.stringify(review.content);
 
   function updatePart(index, patch) {
@@ -350,6 +362,87 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "Could not clone published version.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGeneratePracticeDraft() {
+    setBusy(true);
+    setErrorMessage("");
+    setPracticeStatus("Generating local practice draft (requires local Ollama)...");
+    try {
+      const record = await generatePracticeDraft(review.draftId, {}, token.trim());
+      setPracticeDraftRecord(record);
+      setPracticeStatus(
+        `Draft origin: ${record.provenance} (${record.modelTag}, ${record.elapsedSeconds}s, ${record.arithmeticChecksPassed} arithmetic check(s) passed). Review and edit before saving.`
+      );
+    } catch (err) {
+      setPracticeStatus("Generation failed — edit or import original teacher questions below.");
+      setErrorMessage(err instanceof Error ? err.message : "Practice generation failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleAdoptGeneratedPractice() {
+    const qs = practiceDraftRecord?.draft?.questions;
+    if (!Array.isArray(qs) || qs.length === 0) {
+      return;
+    }
+    const mapped = qs.map((q) => ({
+      id: q.id,
+      concept: q.concept,
+      promptHi: q.questionHi,
+      answerHi:
+        q.options?.find((opt) => opt.id === q.correctOptionId)?.textHi ?? q.explanationHi,
+      explanationHi: q.explanationHi,
+      simpleExplanationHi: q.simpleExplanationHi,
+      hintHi: q.hintHi,
+      options: q.options,
+      correctOptionId: q.correctOptionId,
+      sourceRefs: q.sourceRefs,
+      remediation: q.remediation ?? undefined,
+      equivalentItemId: q.equivalentItemId ?? undefined,
+      arithmeticCheck: q.arithmeticCheck ?? undefined,
+      provenance: practiceDraftRecord.provenance,
+      bank: "practice",
+    }));
+    setDraftContent((prev) => ({ ...prev, practice: mapped }));
+    setPracticeStatus(
+      "Copied live AI practice draft into Teacher edit workspace (save revision and sign off before publishing)."
+    );
+  }
+
+  async function handleImportTeacherPractice() {
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const parsed = JSON.parse(practiceImportText);
+      const list = Array.isArray(parsed) ? parsed : parsed?.questions;
+      if (!Array.isArray(list) || list.length === 0) {
+        throw new Error("Provide a JSON array of practice questions (or { questions: [...] }).");
+      }
+      const updated = await importPracticeQuestions(
+        review.draftId,
+        {
+          expectedRevision: review.revision,
+          actorRole,
+          summary: "Imported original teacher practice questions.",
+          questions: list,
+        },
+        token.trim()
+      );
+      setPracticeImportText("");
+      setPracticeStatus(
+        `Imported ${list.length} teacher practice question(s) into revision ${updated.revision}.`
+      );
+      applyServerReview(
+        updated,
+        `Imported ${list.length} teacher practice question(s). Sign off before publishing.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not import practice JSON.");
     } finally {
       setBusy(false);
     }
@@ -925,6 +1018,113 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
             )}
           </div>
 
+          <div id="practice-section" className="review-fieldset">
+            <div className="studio-top-row">
+              <h3 className="subsection-heading">
+                Practice Questions ({draftContent.practice?.length ?? 0})
+              </h3>
+              <span className="status-chip status-chip-teacher">Teacher edit</span>
+            </div>
+            <p className="hint">
+              Generation uses the same local model and reviewed evidence IDs only. If generation is
+              unavailable, edit or import original teacher questions below.
+            </p>
+            <div className="button-row">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy}
+                onClick={handleGeneratePracticeDraft}
+              >
+                Generate practice draft (local AI)
+              </button>
+              {practiceDraftRecord && (
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  disabled={busy}
+                  onClick={handleAdoptGeneratedPractice}
+                >
+                  Copy draft into review editor
+                </button>
+              )}
+            </div>
+            {practiceDraftRecord && (
+              <p className="hint">
+                <span className="status-chip status-chip-generation">
+                  Generation: {practiceDraftRecord.provenance}
+                </span>{" "}
+                Model: <code>{practiceDraftRecord.modelTag}</code> · Arithmetic checks passed:{" "}
+                <strong>{practiceDraftRecord.arithmeticChecksPassed}</strong>
+              </p>
+            )}
+            {practiceStatus && (
+              <p className="audio-active-line" role="status" aria-live="polite">
+                {practiceStatus}
+              </p>
+            )}
+
+            <label htmlFor="practice-import-json" className="studio-label">
+              Import original teacher questions (JSON)
+            </label>
+            <textarea
+              id="practice-import-json"
+              rows={4}
+              className="studio-textarea"
+              value={practiceImportText}
+              onChange={(e) => setPracticeImportText(e.target.value)}
+              placeholder='[{"id":"q1","concept":"ammeter","promptHi":"...","answerHi":"...","options":[{"id":"a","textHi":"..."},{"id":"b","textHi":"..."}],"correctOptionId":"a","sourceRefs":["cell_1"],"provenance":"original_demo"}]'
+            />
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={busy || !practiceImportText.trim()}
+              onClick={handleImportTeacherPractice}
+            >
+              Validate &amp; import teacher questions
+            </button>
+
+            {(draftContent.practice ?? []).map((item, idx) => (
+              <div key={`${item.id}-${idx}`} id={`practice:${item.id}`} className="draft-detail-card">
+                <p>
+                  <strong>{item.id}</strong> · Origin:{" "}
+                  <code>{item.provenance ?? "original_demo"}</code> · Bank:{" "}
+                  <code>{item.bank ?? "practice"}</code>
+                </p>
+                <label className="studio-label">
+                  Question (Hindi)
+                  <input
+                    className="studio-input studio-num-full"
+                    value={item.promptHi ?? ""}
+                    onChange={(e) =>
+                      setDraftContent((prev) => ({
+                        ...prev,
+                        practice: prev.practice.map((p, i) =>
+                          i === idx ? { ...p, promptHi: e.target.value } : p
+                        ),
+                      }))
+                    }
+                  />
+                </label>
+                <label className="studio-label">
+                  Answer / Explanation (Hindi)
+                  <input
+                    className="studio-input studio-num-full"
+                    value={item.explanationHi ?? item.answerHi ?? ""}
+                    onChange={(e) =>
+                      setDraftContent((prev) => ({
+                        ...prev,
+                        practice: prev.practice.map((p, i) =>
+                          i === idx ? { ...p, explanationHi: e.target.value } : p
+                        ),
+                      }))
+                    }
+                  />
+                </label>
+              </div>
+            ))}
+          </div>
+
           <div className="review-fieldset publish-gate-card">
             <h3 className="subsection-heading">Publication Gate (Human Visual Sign-Off)</h3>
             <p className="hint">
@@ -945,6 +1145,21 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
                 <span>{label}</span>
               </label>
             ))}
+            {hasPracticeItems && (
+              <label className="review-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={checklist.confirmedPractice}
+                  onChange={(e) =>
+                    setChecklist((prev) => ({ ...prev, confirmedPractice: e.target.checked }))
+                  }
+                />
+                <span>
+                  I signed off on every practice question, option, answer key, arithmetic check, and
+                  Hindi explanation.
+                </span>
+              </label>
+            )}
             {review.source?.cropImageBase64 && (
               <label className="review-checkbox-row">
                 <input

@@ -837,8 +837,8 @@ def _build_public_snapshot(
                 "traversal": traversal,
             },
             "graph": content.get("graph"),
-            "equation": None,
-            "practice": None,
+            "equation": content.get("equation"),
+            "practice": content.get("practice"),
             "evidence": evidence,
             "assets": public_assets or None,
             "audioCoverage": audio_coverage,
@@ -944,6 +944,11 @@ def publish_review(
             if missing_checks:
                 raise PublishBlockedError(
                     f"Human visual comparison checklist incomplete: missing {', '.join(missing_checks)}.",
+                    validation=validation,
+                )
+            if content.get("practice") and not checklist.get("confirmedPractice"):
+                raise PublishBlockedError(
+                    "Practice publication requires explicit teacher sign-off on answers and wording (confirmedPractice).",
                     validation=validation,
                 )
 
@@ -2035,6 +2040,8 @@ def clone_published_pack_to_draft(
         ],
         "unresolvedItems": [],
         **({"graph": pack.graph.model_dump()} if pack.graph is not None else {}),
+        **({"equation": pack.equation.model_dump()} if pack.equation is not None else {}),
+        **({"practice": [item.model_dump() for item in pack.practice]} if pack.practice is not None else {}),
     }
     return create_review_draft(
         draft_id=clone_id,

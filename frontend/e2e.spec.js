@@ -4,7 +4,7 @@ import { expect, test } from "@playwright/test";
 test("startup, switching parts by accessible name, and closed-loop stop", async ({ page }) => {
   await page.goto("/");
 
-  await expect(page.getByText("मूल डेमो")).toBeVisible();
+  await expect(page.locator(".chapter-bar .provenance-badge")).toContainText("मूल डेमो");
   await expect(page.getByRole("heading", { level: 1 })).toContainText("सरल विद्युत परिपथ");
 
   await page.getByRole("button", { name: "पाठ शुरू करें" }).click();
@@ -1133,7 +1133,7 @@ test("predict and try switch experiment supports skip, open, trace break, close,
   await expect(page.locator(".experiment-lamp-line")).toContainText("जल रहा है");
   await expect(page.locator("svg.diagram-svg .sym-circle-lit")).toHaveCount(1);
 
-  await page.getByRole("button", { name: "रीसेट करें" }).click();
+  await page.locator(".experiment-card").getByRole("button", { name: "रीसेट करें", exact: true }).click();
   await expect(page.getByRole("button", { name: "बल्ब बुझ जाएगा" })).toBeVisible();
 });
 
@@ -1160,7 +1160,238 @@ test("sonified V-I graph demonstrates 0.4 A, 2 V readout and trend navigation us
   await expect(page.locator(".graph-card .audio-active-line")).toContainText("बढ़ता रुझान");
 
   // Stop & Previous point work cleanly via buttons alone.
-  await page.getByRole("button", { name: "बंद करें" }).click();
+  await page.locator(".graph-card").getByRole("button", { name: "बंद करें" }).click();
   await page.getByRole("button", { name: "पिछला बिंदु" }).click();
   await expect(page.locator(".graph-card .audio-active-line")).toContainText("0.2 A");
+});
+
+test("MathStep navigates operator order, fraction, exponent, 0 ohm, no voice, and offline", async ({
+  page,
+}) => {
+  // Remove browser speechSynthesis and block all non-loopback network requests.
+  await page.addInitScript(() => {
+    delete window.speechSynthesis;
+    window.SpeechSynthesisUtterance = undefined;
+  });
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === "127.0.0.1" || url.hostname === "localhost") {
+      return route.continue();
+    }
+    return route.abort();
+  });
+
+  await page.goto("/");
+  const mathCard = page.locator(".math-card");
+  await expect(mathCard.getByRole("heading", { level: 2 })).toBeVisible();
+  await expect(mathCard.locator("math")).toBeVisible();
+  await expect(mathCard.locator(".math-plain-fallback")).toContainText("V = I × R");
+
+  // Operator order traversal: root -> V -> (I × R) -> I -> R -> parent -> parent.
+  await mathCard.getByRole("button", { name: "पद में प्रवेश करें" }).click();
+  await expect(mathCard.locator(".math-term-heading")).toContainText("V");
+  await mathCard.getByRole("button", { name: "अगला सहपद" }).click();
+  await expect(mathCard.locator(".math-term-heading")).toContainText("I × R");
+  await mathCard.getByRole("button", { name: "पद में प्रवेश करें" }).click();
+  await expect(mathCard.locator(".math-term-heading")).toContainText("I");
+  await mathCard.getByRole("button", { name: "अगला सहपद" }).click();
+  await expect(mathCard.locator(".math-term-heading")).toContainText("R");
+  await mathCard.getByRole("button", { name: "मूल पद पर लौटें" }).click();
+  await expect(mathCard.locator(".math-term-heading")).toContainText("I × R");
+  await mathCard.getByRole("button", { name: "मूल पद पर लौटें" }).click();
+  await expect(mathCard.locator(".math-term-heading")).toContainText("पूरा समीकरण");
+
+  // Fraction reading (I = Q / t): numerator Q then denominator t.
+  await mathCard.getByRole("button", { name: /I = Q \/ t/ }).click();
+  await expect(mathCard.locator("math mfrac")).toHaveCount(1);
+  await mathCard.getByRole("button", { name: "पद में प्रवेश करें" }).click();
+  await mathCard.getByRole("button", { name: "अगला सहपद" }).click();
+  await mathCard.getByRole("button", { name: "पद में प्रवेश करें" }).click();
+  await expect(mathCard.locator(".math-status-line")).toContainText("अंश");
+  await mathCard.getByRole("button", { name: "अगला सहपद" }).click();
+  await expect(mathCard.locator(".math-status-line")).toContainText("हर");
+
+  // Original labelled power example (P_R = I² × R): distinct subscript and exponent nodes.
+  await mathCard.getByRole("button", { name: /P_R = I² × R/ }).click();
+  await expect(mathCard.locator(".provenance-badge")).toContainText("मूल उदाहरण");
+  await expect(mathCard.locator("math msub")).toHaveCount(1);
+  await expect(mathCard.locator("math msup")).toHaveCount(1);
+  await mathCard.getByRole("button", { name: "पद में प्रवेश करें" }).click();
+  await expect(mathCard.locator(".math-term-heading")).toContainText("उप-चिह्न");
+  await mathCard.getByRole("button", { name: "अगला सहपद" }).click();
+  await mathCard.getByRole("button", { name: "पद में प्रवेश करें" }).click();
+  await mathCard.getByRole("button", { name: "अगला सहपद" }).click();
+  await mathCard.getByRole("button", { name: "मूल पद पर लौटें" }).click();
+  await mathCard.getByRole("button", { name: "पद में प्रवेश करें" }).click();
+  await mathCard.getByRole("button", { name: "पद में प्रवेश करें" }).click();
+  await mathCard.getByRole("button", { name: "अगला सहपद" }).click();
+  await expect(mathCard.locator(".math-status-line")).toContainText("घातांक");
+
+  // Hearing whole equation without browser voice keeps Hindi phrase & honest message visible.
+  await mathCard.getByRole("button", { name: "पूरा समीकरण सुनें" }).click();
+  await expect(mathCard.locator(".math-status-line")).toContainText("सबस्क्रिप्ट");
+
+  // Deterministic worked example: 6 V / 3 ohm = 2 A, division by zero, negative resistance, reset.
+  await expect(mathCard.locator(".math-calc-result")).toContainText("6 वोल्ट ÷ 3 ओम = 2 एम्पियर");
+  await mathCard.getByLabel("प्रतिरोध R (ओम, Ω)").fill("0");
+  await mathCard.getByRole("button", { name: "धारा निकालें (I = V / R)" }).click();
+  await expect(mathCard.getByRole("alert")).toContainText("शून्य प्रतिरोध");
+
+  await mathCard.getByLabel("प्रतिरोध R (ओम, Ω)").fill("-2");
+  await mathCard.getByRole("button", { name: "धारा निकालें (I = V / R)" }).click();
+  await expect(mathCard.getByRole("alert")).toContainText("अमान्य प्रतिरोध");
+
+  await mathCard.getByRole("button", { name: "6 V, 3 Ω पर रीसेट करें" }).click();
+  await expect(mathCard.locator(".math-calc-result")).toContainText("2 एम्पियर");
+});
+
+test("Practice supports no-network question, wrong answer + hint, retry scoring, and reset", async ({
+  page,
+}) => {
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === "127.0.0.1" || url.hostname === "localhost") {
+      return route.continue();
+    }
+    return route.abort();
+  });
+
+  await page.goto("/");
+  const practiceCard = page.locator(".practice-card");
+  await expect(practiceCard.locator(".status-chip-student")).toContainText("छात्र दृश्य");
+  await expect(practiceCard.locator(".provenance-badge")).toContainText("मूल डेमो अभ्यास");
+
+  // Select wrong option using native radio control and Check answer.
+  await practiceCard.getByRole("radio", { name: "बल्ब की चमक का रंग" }).check();
+  await practiceCard.getByRole("button", { name: "उत्तर जाँचें" }).click();
+  await expect(practiceCard.getByRole("alert")).toContainText("यह सही नहीं है");
+  await expect(practiceCard.locator(".practice-score-grid")).toContainText("पहली बार सही: 0 / 1");
+  await expect(practiceCard.getByText(/परिपथ का भाग: एमीटर/)).toBeVisible();
+  await expect(practiceCard.getByRole("button", { name: "समतुल्य अभ्यास प्रश्न आज़माएँ" })).toBeVisible();
+
+  // Request hint & switch to simpler explanation level.
+  await practiceCard.getByRole("button", { name: "संकेत लें" }).click();
+  await expect(practiceCard.locator(".audio-active-line")).toContainText("संकेत लें");
+  await practiceCard.getByRole("button", { name: "सरल व्याख्या" }).click();
+
+  // Retry with the correct answer: first-attempt score MUST stay 0 / 1 while retries count 1 (correct: 1).
+  await practiceCard.getByRole("radio", { name: "विद्युत धारा (एम्पियर में)" }).check();
+  await practiceCard.getByRole("button", { name: "उत्तर जाँचें" }).click();
+  await expect(practiceCard.locator(".practice-score-grid")).toContainText("पहली बार सही: 0 / 1");
+  await expect(practiceCard.locator(".practice-score-grid")).toContainText("दोबारा प्रयास: 1 (सही: 1)");
+
+  // Shared-phone reset clears local progress back to 0 / 0.
+  await practiceCard.getByRole("button", { name: "प्रगति रीसेट करें (साझा फ़ोन)" }).click();
+  await expect(practiceCard.locator(".practice-score-grid")).toContainText("पहली बार सही: 0 / 0");
+  await expect(practiceCard.locator(".practice-score-grid")).toContainText("दोबारा प्रयास: 0 (सही: 0)");
+});
+
+test("Review workspace shows distinct Generation and Teacher edit statuses for practice draft", async ({
+  page,
+}) => {
+  await page.route("**/api/studio/reviews/*/practice/draft", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        draftId: "prac_mock_1",
+        status: "ready_for_review",
+        provenance: "live_ai_draft",
+        modelTag: "qwen3-vl:2b",
+        elapsedSeconds: 0.42,
+        generatedAt: "2026-12-27T15:00:00+00:00",
+        repairAttempted: false,
+        allowedEvidenceRefs: ["cell_1"],
+        arithmeticChecksPassed: 1,
+        draft: {
+          overviewHi: "अभ्यास परिचय।",
+          explanationStandardHi: "मानक व्याख्या।",
+          explanationSimpleHi: "सरल व्याख्या।",
+          workedExample: {
+            titleHi: "6 V और 3 Ω",
+            problemHi: "धारा ज्ञात करें।",
+            stepsHi: ["I = 6 / 3 = 2 A"],
+            answerHi: "2 A",
+            unit: "A",
+            sourceRefs: ["cell_1"],
+          },
+          questions: [
+            {
+              id: "q_gen_1",
+              concept: "ammeter_role",
+              questionHi: "एमीटर क्या मापता है?",
+              options: [
+                { id: "a", textHi: "विद्युत धारा" },
+                { id: "b", textHi: "तापमान" },
+              ],
+              correctOptionId: "a",
+              explanationHi: "एमीटर विद्युत धारा मापता है।",
+              simpleExplanationHi: "एमीटर धारा मापता है।",
+              hintHi: "सेल के पास लगे एमीटर को देखें।",
+              sourceRefs: ["cell_1"],
+            },
+          ],
+          sourceRefs: ["cell_1"],
+        },
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "शिक्षक स्टूडियो" }).click();
+  await page.getByLabel(/Local presenter token/).fill(process.env.E2E_STUDIO_TOKEN || "");
+  await page.getByRole("button", { name: "Open fault demo (wrong link)" }).click();
+  await expect(page.locator("#practice-section .status-chip-teacher")).toContainText("Teacher edit");
+
+  await page.getByRole("button", { name: "Generate practice draft (local AI)" }).click();
+  await expect(page.locator("#practice-section .status-chip-generation")).toContainText(
+    "Generation: live_ai_draft"
+  );
+  await page.getByRole("button", { name: "Copy draft into review editor" }).click();
+  await expect(page.locator("#practice-section")).toContainText("q_gen_1");
+});
+
+test("Tutor handles opt-in, ammeter query, outside chapter, backend unavailable, and offline FAQ", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const tutorCard = page.locator(".tutor-card");
+  await expect(tutorCard.getByRole("heading", { level: 2 })).toBeVisible();
+  await expect(tutorCard.locator(".tutor-faq-badge")).toContainText("लाइव AI नहीं");
+
+  // Input stays disabled until explicit opt-in checkbox is checked.
+  const input = tutorCard.locator("#tutor-question-input");
+  await expect(input).toBeDisabled();
+  await tutorCard.getByRole("checkbox").check();
+  await expect(input).toBeEnabled();
+
+  // Direct approved fact query: "एमीटर क्या मापता है?"
+  await input.fill("एमीटर क्या मापता है?");
+  await tutorCard.getByRole("button", { name: "समीक्षित स्रोतों से पूछें" }).click();
+  await expect(tutorCard.locator(".tutor-response-box")).toContainText("एमीटर विद्युत धारा मापता है");
+  await expect(tutorCard.locator(".tutor-response-box")).toContainText("part_ammeter_1");
+
+  // Question outside the chapter returns honest unsupported response + suggested topics.
+  await input.fill("मंगल ग्रह पर पानी कब मिला?");
+  await tutorCard.getByRole("button", { name: "समीक्षित स्रोतों से पूछें" }).click();
+  await expect(tutorCard.locator(".tutor-response-box")).toContainText("स्रोत समर्थन अपर्याप्त");
+  await expect(tutorCard.locator(".tutor-response-box")).toContainText("विद्युत सेल");
+
+  // Simulate backend unavailability (503): shows honest error, offline FAQ & reading stay usable.
+  await page.route("**/api/tutor", async (route) => {
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ detail: "Ollama offline" }),
+    });
+  });
+  await input.fill("एमीटर क्या मापता है?");
+  await tutorCard.getByRole("button", { name: "समीक्षित स्रोतों से पूछें" }).click();
+  await expect(tutorCard.getByRole("alert")).toContainText("ट्यूटर अभी अनुपलब्ध है");
+
+  // Offline FAQ expands distinctly labelled as NOT live AI, and main lesson reading works unblocked.
+  await tutorCard.locator(".tutor-faq-box button").first().click();
+  await expect(tutorCard.locator(".tutor-faq-answer")).toContainText("लाइव AI नहीं");
+  await page.getByRole("button", { name: "पाठ शुरू करें" }).click();
+  await expect(page.getByRole("heading", { level: 2, name: /विद्युत सेल/ })).toBeVisible();
 });

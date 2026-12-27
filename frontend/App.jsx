@@ -10,7 +10,10 @@ import { createAudioController, findReviewedAudioAsset } from "./audio.js";
 import Circuit from "./Circuit.jsx";
 import { buildCircuitModel, getStepTransition } from "./circuitLogic.js";
 import Graph from "./Graph.jsx";
+import MathStep from "./MathStep.jsx";
+import Practice from "./Practice.jsx";
 import Studio from "./Studio.jsx";
+import Tutor from "./Tutor.jsx";
 
 const INITIAL_AUDIO_STATE = {
   mode: "idle",
@@ -972,6 +975,34 @@ export default function App() {
               packGraph={pack.graph}
               uiLang={uiLang}
               onStopAudio={() => audioRef.current?.stop("graph_change")}
+              onAnnounce={announceNow}
+            />
+
+            <MathStep
+              pack={pack}
+              uiLang={uiLang}
+              audioState={audioState}
+              onPlayClip={(req) => Boolean(audioRef.current?.playClip(req))}
+              onReplayClip={(req) => Boolean(audioRef.current?.replay(req))}
+              onStopAudio={() => audioRef.current?.stop("math_change")}
+              onAudioRateChange={handleAudioRateChange}
+              onAnnounce={announceNow}
+            />
+
+            <Practice
+              pack={pack}
+              uiLang={uiLang}
+              audioState={audioState}
+              onPlayClip={(req) => Boolean(audioRef.current?.playClip(req))}
+              onReplayClip={(req) => Boolean(audioRef.current?.replay(req))}
+              onStopAudio={() => audioRef.current?.stop("practice_change")}
+              onAnnounce={announceNow}
+            />
+
+            <Tutor
+              pack={pack}
+              activeVersion={selectedVersion ?? packList.find((p) => p.id === pack.id)?.latestVersion ?? 1}
+              uiLang={uiLang}
               onAnnounce={announceNow}
             />
 

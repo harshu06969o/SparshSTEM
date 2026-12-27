@@ -1398,6 +1398,256 @@ body {
   font-weight: 700;
 }
 
+.math-card,
+.math-display-box,
+.math-term-box,
+.math-calc-box,
+.math-calc-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.math-display-box {
+  padding: 0.875rem;
+  border: 2px solid var(--navy);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.math-native {
+  font-size: 1.75rem;
+  line-height: 1.5;
+  color: var(--navy);
+  text-align: center;
+  overflow-x: auto;
+  padding: 0.25rem 0;
+}
+
+.math-node-active {
+  background: var(--amber-soft);
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.math-plain-fallback {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.math-plain-fallback code {
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.math-term-heading,
+.math-sub-heading {
+  margin: 0;
+  font-size: 1.05rem;
+  color: var(--navy);
+}
+
+.math-term-heading:focus {
+  outline: 3px solid var(--navy);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 6px var(--amber);
+  border-radius: 4px;
+}
+
+.math-type-chip {
+  display: inline-block;
+  padding: 0.15rem 0.55rem;
+  border: 1.5px solid var(--navy);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--navy);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.math-meta-line {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.math-spoken-line {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--navy);
+}
+
+.math-status-line {
+  margin: 0;
+}
+
+.math-calc-result {
+  margin: 0;
+  padding: 0.625rem 0.75rem;
+  border: 2px solid var(--teal);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--navy);
+  font-weight: 700;
+}
+
+.math-glossary {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 0.625rem;
+}
+
+.math-glossary-row {
+  padding: 0.5rem 0.625rem;
+  border: 1.5px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.math-glossary-row dt {
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.math-glossary-row dd {
+  margin: 0.2rem 0 0;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.math-glossary-sym {
+  display: inline-block;
+  padding: 0 0.3rem;
+  border-radius: 4px;
+  background: var(--amber-soft);
+  color: var(--navy);
+}
+
+.math-glossary-unit {
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.practice-card,
+.practice-question-box,
+.practice-score-box,
+.practice-radio-list,
+.practice-remediation-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.practice-fieldset {
+  margin: 0;
+  padding: 0.75rem;
+  border: 2px solid var(--navy);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.practice-legend {
+  padding: 0 0.4rem;
+  font-weight: 700;
+  font-size: 1.02rem;
+  color: var(--navy);
+}
+
+.practice-radio-label {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-height: var(--min-target);
+  padding: 0.5rem 0.75rem;
+  border: 2px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--navy);
+  cursor: pointer;
+}
+
+.practice-radio-label input[type="radio"] {
+  width: 1.25rem;
+  height: 1.25rem;
+  accent-color: var(--teal);
+  flex-shrink: 0;
+}
+
+.practice-radio-label:has(input[type="radio"]:checked) {
+  border-color: var(--teal);
+  background: var(--amber-soft);
+  font-weight: 700;
+}
+
+.practice-score-grid {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+}
+
+.practice-score-chip {
+  padding: 0.35rem 0.7rem;
+  border: 1.5px solid var(--navy);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--navy);
+  font-size: 0.92rem;
+}
+
+.status-chip {
+  display: inline-block;
+  padding: 0.18rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  border: 1.5px solid var(--navy);
+}
+
+.status-chip-student {
+  background: var(--teal);
+  color: #FFFFFF;
+}
+
+.status-chip-teacher {
+  background: var(--amber);
+  color: var(--navy);
+}
+
+.status-chip-generation {
+  background: var(--bg);
+  color: var(--navy);
+}
+
+.tutor-card,
+.tutor-form,
+.tutor-response-box,
+.tutor-faq-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.tutor-faq-box {
+  border-style: dashed;
+}
+
+.tutor-faq-badge {
+  background: var(--surface);
+  color: var(--navy);
+  border-style: dashed;
+}
+
+.tutor-faq-answer p {
+  margin: 0.35rem 0 0;
+}
+
 /* Double-ring focus indicator stays visible on warm white, white, and teal surfaces. */
 .btn:focus-visible,
 .lang-btn:focus-visible,

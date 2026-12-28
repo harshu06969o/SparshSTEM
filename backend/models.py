@@ -561,6 +561,58 @@ class AssetItem(BaseModel):
     textHash: str | None = None
 
 
+class SectionKind(str):
+    pass
+
+
+PackSectionKind = Literal["overview", "diagram", "graph", "equation", "practice", "summary"]
+
+
+class PackSection(BaseModel):
+    model_config = STRICT_CONFIG
+
+    id: str = Field(min_length=1, max_length=64)
+    kind: PackSectionKind
+    titleHi: str = Field(min_length=1, max_length=160)
+    titleEn: str | None = Field(default=None, max_length=160)
+    order: int = Field(ge=1)
+    itemId: str = Field(min_length=1, max_length=64)
+    sourcePage: int | None = Field(default=None, ge=1)
+    cropBox: tuple[float, float, float, float] | None = None
+    summaryHi: str | None = Field(default=None, max_length=400)
+
+    @field_validator("id", "itemId")
+    @classmethod
+    def validate_section_ids(cls, value: str) -> str:
+        if not is_stable_id(value):
+            raise ValueError(f"Section identifier '{value}' must be an ASCII ID.")
+        return value
+
+    @field_validator("cropBox")
+    @classmethod
+    def validate_section_crop(
+        cls, value: tuple[float, float, float, float] | None
+    ) -> tuple[float, float, float, float] | None:
+        return validate_normalized_box(value) if value is not None else None
+
+
+class CoverageLedger(BaseModel):
+    model_config = STRICT_CONFIG
+
+    totalPagesInFile: int = Field(ge=0)
+    pagesExamined: int = Field(ge=0)
+    candidatesIdentified: int = Field(ge=0)
+    # Educator-defined inventory denominator (never derived from model guesses alone).
+    educatorExpectedElements: int = Field(ge=0)
+    publishedObjects: int = Field(ge=0)
+    missingOrUnsupported: list[str] = Field(default_factory=list)
+    reviewMinutes: float = Field(ge=0)
+    packageBytes: int = Field(ge=0)
+    isCompleteChapter: bool
+    scopeLabelHi: str = Field(min_length=1)
+    scopeLabelEn: str = Field(min_length=1)
+
+
 class LessonPack(BaseModel):
     model_config = STRICT_CONFIG
 
@@ -585,6 +637,9 @@ class LessonPack(BaseModel):
     evidence: list[EvidenceItem] | None = None
     assets: list[AssetItem] | None = None
     audioCoverage: dict[str, Any] | None = None
+    # Optional v1-compatible chapter index & honest coverage ledger (old packs stay valid).
+    sections: list[PackSection] | None = None
+    coverage: CoverageLedger | None = None
 
 
 class PackSummary(BaseModel):
@@ -626,3 +681,32 @@ class HealthResponse(BaseModel):
 
     status: Literal["ok"]
     packCount: int
+
+
+class OfflineManifestAsset(BaseModel):
+    model_config = STRICT_CONFIG
+
+    id: str
+    kind: str
+    path: str
+    mediaType: str
+    byteLength: int = Field(ge=0)
+    sha256: str = Field(min_length=64, max_length=64)
+    clipId: str | None = None
+
+
+class OfflinePackManifest(BaseModel):
+    model_config = STRICT_CONFIG
+
+    packId: str
+    version: int = Field(ge=1)
+    versionTag: str
+    schemaVersion: str
+    provenance: ProvenanceLabel
+    packPath: str
+    packByteLength: int = Field(ge=0)
+    packSha256: str = Field(min_length=64, max_length=64)
+    hasFullAudio: bool
+    missingEssentialClipIds: list[str]
+    assets: list[OfflineManifestAsset]
+    totalBytes: int = Field(ge=0)

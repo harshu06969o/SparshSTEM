@@ -245,3 +245,82 @@ export function askTutorQuestion(payload, signal) {
     signal,
   });
 }
+
+export function fetchPackManifest(packId, version, signal) {
+  return requestJson(
+    `/api/packs/${encodeURIComponent(packId)}/versions/${encodeURIComponent(version)}/manifest`,
+    { signal }
+  );
+}
+
+export function listChapterJobs(token) {
+  return requestJson("/api/studio/chapters", { headers: bearerHeader(token) });
+}
+
+export function createChapterJob(payload, token) {
+  return requestJson("/api/studio/chapters", {
+    method: "POST",
+    headers: { ...bearerHeader(token), "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function discoverChapterPage(jobId, payload, token) {
+  return requestJson(`/api/studio/chapters/${encodeURIComponent(jobId)}/discover`, {
+    method: "POST",
+    headers: { ...bearerHeader(token), "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function addChapterRegion(jobId, payload, token) {
+  return requestJson(`/api/studio/chapters/${encodeURIComponent(jobId)}/regions`, {
+    method: "POST",
+    headers: { ...bearerHeader(token), "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function processNextChapterItem(jobId, token) {
+  return requestJson(`/api/studio/chapters/${encodeURIComponent(jobId)}/process-next`, {
+    method: "POST",
+    headers: bearerHeader(token),
+  });
+}
+
+export function retryChapterRegion(jobId, regionId, token) {
+  return requestJson(
+    `/api/studio/chapters/${encodeURIComponent(jobId)}/regions/${encodeURIComponent(regionId)}/retry`,
+    { method: "POST", headers: bearerHeader(token) }
+  );
+}
+
+export function updateChapterLedger(jobId, payload, token) {
+  return requestJson(`/api/studio/chapters/${encodeURIComponent(jobId)}/ledger`, {
+    method: "PUT",
+    headers: { ...bearerHeader(token), "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function publishChapterPack(jobId, payload, token) {
+  return requestJson(`/api/studio/chapters/${encodeURIComponent(jobId)}/publish`, {
+    method: "POST",
+    headers: { ...bearerHeader(token), "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchReviewEvidence(draftId, costParams, token) {
+  const params = new URLSearchParams();
+  for (const [key, val] of Object.entries(costParams || {})) {
+    if (val !== "" && val !== null && val !== undefined) {
+      params.set(key, String(val));
+    }
+  }
+  const qs = params.toString();
+  return requestJson(
+    `/api/studio/reviews/${encodeURIComponent(draftId)}/evidence${qs ? `?${qs}` : ""}`,
+    { headers: bearerHeader(token) }
+  );
+}

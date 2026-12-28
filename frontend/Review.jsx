@@ -3,6 +3,7 @@ import { useState } from "react";
 import {
   clonePackToDraft,
   fetchAudioTargets,
+  fetchReviewEvidence,
   fetchStudioReview,
   generatePracticeDraft,
   importHumanAudioClip,
@@ -50,6 +51,14 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
   const [practiceDraftRecord, setPracticeDraftRecord] = useState(null);
   const [practiceImportText, setPracticeImportText] = useState("");
   const [practiceStatus, setPracticeStatus] = useState("");
+  const [evidenceReport, setEvidenceReport] = useState(null);
+  const [costInputs, setCostInputs] = useState({
+    ocrInr: "",
+    generationInr: "",
+    speechInr: "",
+    computeInr: "",
+    reuseCount: "",
+  });
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
@@ -446,6 +455,39 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleLoadEvidence() {
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const report = await fetchReviewEvidence(review.draftId, costInputs, token.trim());
+      setEvidenceReport(report);
+      setStatusMessage("Loaded sanitized teacher-only evidence snapshot.");
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not load evidence view.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleExportEvidenceJson() {
+    if (!evidenceReport) {
+      return;
+    }
+    const blob = new Blob([JSON.stringify(evidenceReport, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `sparshstem-evidence-${review.draftId}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 500);
+  }
+
+  function fmtMetric(val, suffix = "") {
+    return val === null || val === undefined ? "Pending / not measured" : `${val}${suffix}`;
   }
 
   return (
@@ -1256,6 +1298,160 @@ export default function Review({ initialReview, token, onBack, onReviewUpdated }
             </div>
           )}
         </div>
+      </div>
+
+      <div className="review-fieldset">
+        <div className="studio-top-row">
+          <h3 className="subsection-heading">Teacher-Only Evidence View &amp; Export</h3>
+          <div className="studio-inline-row">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={handleLoadEvidence}
+            >
+              Load teacher evidence view
+            </button>
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={!evidenceReport}
+              onClick={handleExportEvidenceJson}
+            >
+              Export safe JSON
+            </button>
+          </div>
+        </div>
+        <p className="hint">
+          Anonymous snapshot using recorded fields only — no tokens, raw PDFs, unauthorised clips,
+          file paths, or personal identifiers. Unrecorded telemetry stays{" "}
+          <strong>Pending / not measured</strong> (never defaulted to zero).
+        </p>
+
+        <div className="studio-meta-grid">
+          <label className="studio-label">
+            Metered OCR (INR, optional)
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              placeholder="unknown"
+              className="studio-num-input studio-num-full"
+              value={costInputs.ocrInr}
+              onChange={(e) => setCostInputs((p) => ({ ...p, ocrInr: e.target.value }))}
+            />
+          </label>
+          <label className="studio-label">
+            Metered generation (INR)
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              placeholder="unknown"
+              className="studio-num-input studio-num-full"
+              value={costInputs.generationInr}
+              onChange={(e) => setCostInputs((p) => ({ ...p, generationInr: e.target.value }))}
+            />
+          </label>
+          <label className="studio-label">
+            Metered speech (INR)
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              placeholder="unknown"
+              className="studio-num-input studio-num-full"
+              value={costInputs.speechInr}
+              onChange={(e) => setCostInputs((p) => ({ ...p, speechInr: e.target.value }))}
+            />
+          </label>
+          <label className="studio-label">
+            Known compute (INR)
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              placeholder="unknown"
+              className="studio-num-input studio-num-full"
+              value={costInputs.computeInr}
+              onChange={(e) => setCostInputs((p) => ({ ...p, computeInr: e.target.value }))}
+            />
+          </label>
+          <label className="studio-label">
+            Actual reuse count
+            <input
+              type="number"
+              min="1"
+              step="1"
+              placeholder="unknown"
+              className="studio-num-input studio-num-full"
+              value={costInputs.reuseCount}
+              onChange={(e) => setCostInputs((p) => ({ ...p, reuseCount: e.target.value }))}
+            />
+          </label>
+        </div>
+
+        {evidenceReport && (
+          <div id="teacher-evidence-panel" className="draft-detail-card">
+            <p className="hint">
+              <strong>Region:</strong> page {fmtMetric(evidenceReport.inputRegion?.sourcePage)} ·{" "}
+              fig {fmtMetric(evidenceReport.inputRegion?.figureRef)} ·{" "}
+              <strong>Model:</strong> {fmtMetric(evidenceReport.modelAndOrigin?.modelTag)} ·{" "}
+              <strong>Origin:</strong> {evidenceReport.modelAndOrigin?.operationOrigin}
+            </p>
+            <div className="coverage-grid">
+              <div className="coverage-stat">
+                <span className="hint">Preparation (s)</span>
+                <strong>{fmtMetric(evidenceReport.measuredTelemetry?.preparationSeconds, " s")}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Inference (s)</span>
+                <strong>{fmtMetric(evidenceReport.measuredTelemetry?.inferenceSeconds, " s")}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Review time (min)</span>
+                <strong>{fmtMetric(evidenceReport.measuredTelemetry?.reviewMinutes, " min")}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Pack bytes</span>
+                <strong>{fmtMetric(evidenceReport.measuredTelemetry?.packBytes, " B")}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Device startup</span>
+                <strong>{fmtMetric(evidenceReport.measuredTelemetry?.deviceStartupMs, " ms")}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Offline tasks</span>
+                <strong>{fmtMetric(evidenceReport.measuredTelemetry?.successfulOfflineTasks)}</strong>
+              </div>
+            </div>
+
+            <p>
+              <strong>Manual work:</strong> {evidenceReport.manualWork?.reviewEditCount} edit(s) ·
+              Approved: {evidenceReport.manualWork?.humanApprovalRecorded ? "Yes" : "No"} ·
+              Approved clips: {evidenceReport.manualWork?.approvedClipCount}
+            </p>
+            <p>
+              <strong>Automated checks:</strong> {evidenceReport.automatedChecks?.blockingIssueCount}{" "}
+              blocking, {evidenceReport.automatedChecks?.warningIssueCount} warnings · Simple loop:{" "}
+              {evidenceReport.automatedChecks?.simpleLoopSimulationEligible ? "Yes" : "No"}
+            </p>
+            <p>
+              <strong>Learner outcomes:</strong> {evidenceReport.learnerOutcomes?.summaryLabel}
+            </p>
+            <p className="hint">
+              <strong>Cost summary:</strong> Known subtotal:{" "}
+              {fmtMetric(evidenceReport.costSummary?.knownMeteredSubtotalInr, " INR")} · Unknown:{" "}
+              {evidenceReport.costSummary?.unknownCategories?.join(", ") || "None"} ·{" "}
+              {evidenceReport.costSummary?.illustrationOnly?.note}
+            </p>
+            <p className="hint">
+              <strong>Reuse &amp; partnerships:</strong>{" "}
+              {evidenceReport.reuseAndPartnerships?.crossSchoolReuseNote}{" "}
+              {evidenceReport.reuseAndPartnerships?.externalPartnerships}
+            </p>
+          </div>
+        )}
       </div>
 
       <div className="review-fieldset">

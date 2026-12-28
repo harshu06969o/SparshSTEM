@@ -6,12 +6,24 @@ import {
   fetchPackList,
   fetchPackVersions,
 } from "./api.js";
-import { createAudioController, findReviewedAudioAsset } from "./audio.js";
+import { AUDIO_PREFS_KEY, createAudioController, findReviewedAudioAsset } from "./audio.js";
 import Circuit from "./Circuit.jsx";
 import { buildCircuitModel, getStepTransition } from "./circuitLogic.js";
 import Graph from "./Graph.jsx";
 import MathStep from "./MathStep.jsx";
+import {
+  checkBrowserStorage,
+  clearAllOfflineStorage,
+  formatBytes,
+  hydrateOfflinePackWithObjectUrls,
+  listInstalledOfflinePacks,
+  registerOfflineServiceWorker,
+  removeOfflinePack,
+  revokeObjectUrls,
+  saveLessonPackOffline,
+} from "./offline.js";
 import Practice from "./Practice.jsx";
+import { resetPracticeProgress } from "./practiceLogic.js";
 import Studio from "./Studio.jsx";
 import Tutor from "./Tutor.jsx";
 
@@ -306,6 +318,39 @@ function readInitialSelectionFromUrl() {
   };
 }
 
+const LAST_SECTION_KEY = "sparshstem.lastSection.v1";
+
+function sectionAnchorForKind(kind) {
+  if (kind === "diagram") return "circuit-heading";
+  if (kind === "graph") return "graph-heading";
+  if (kind === "equation") return "math-step-heading";
+  if (kind === "practice") return "practice-heading";
+  return "main-content";
+}
+
+function readSavedLastSection(packId) {
+  try {
+    const raw = localStorage.getItem(LAST_SECTION_KEY);
+    if (!raw || !packId) return null;
+    const map = JSON.parse(raw);
+    return typeof map?.[packId] === "string" ? map[packId] : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedLastSection(packId, sectionId) {
+  try {
+    if (!packId || !sectionId) return;
+    const raw = localStorage.getItem(LAST_SECTION_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    map[packId] = sectionId;
+    localStorage.setItem(LAST_SECTION_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors safely.
+  }
+}
+
 function updateLearnerUrl(packId, version) {
   if (typeof window === "undefined" || !packId) {
     return;
@@ -350,6 +395,12 @@ export default function App() {
   const [reloadCount, setReloadCount] = useState(0);
   const [announcement, setAnnouncement] = useState("");
   const [audioState, setAudioState] = useState(INITIAL_AUDIO_STATE);
+  const [installedOfflinePacks, setInstalledOfflinePacks] = useState([]);
+  const [isOfflineSource, setIsOfflineSource] = useState(false);
+  const [offlineProgress, setOfflineProgress] = useState(null);
+  const [offlineError, setOfflineError] = useState("");
+  const [storageStatus, setStorageStatus] = useState(null);
+  const [swUpdateReady, setSwUpdateReady] = useState(false);
   const [viewMode, setViewMode] = useState(() =>
     typeof window !== "undefined" && window.location.hash === "#studio" ? "studio" : "lesson"
   );
@@ -359,6 +410,9 @@ export default function App() {
   const pendingFocusRef = useRef(null);
   const replayTimerRef = useRef(null);
   const audioRef = useRef(null);
+  const offlineAbortRef = useRef(null);
+  const objectUrlsRef = useRef([]);
+  const swHandleRef = useRef(null);
 
   const copy = UI_COPY[uiLang];
 
@@ -388,7 +442,14 @@ export default function App() {
   }, [uiLang, copy.pageTitle]);
 
   useEffect(() => {
+    checkBrowserStorage().then(setStorageStatus).catch(() => {});
+    swHandleRef.current = registerOfflineServiceWorker({
+      onUpdateReady: () => setSwUpdateReady(true),
+    });
     return () => {
+      offlineAbortRef.current?.abort();
+      revokeObjectUrls(objectUrlsRef.current);
+      objectUrlsRef.current = [];
       if (replayTimerRef.current) {
         clearTimeout(replayTimerRef.current);
       }
@@ -401,19 +462,54 @@ export default function App() {
     async function loadSelectedPack() {
       setStatus("loading");
       setErrorMessage("");
-      setPack(null);
-      setVersionList([]);
+      setIsOfflineSource(false);
       setStarted(false);
       setStepIndex(0);
       setLoopCompleted(false);
       setVisitedIds(new Set());
       setShowExplanation(false);
 
+      // Cold start: read installed offline packs FIRST without waiting for /api/health.
+      const installed = await listInstalledOfflinePacks();
+      if (controller.signal.aborted) {
+        return;
+      }
+      setInstalledOfflinePacks(installed);
+      const localMatch = selectedPackId
+        ? installed.find((item) => item.packId === selectedPackId)
+        : installed[0] ?? null;
+      let showedLocal = false;
+
+      if (localMatch && (!selectedVersion || localMatch.version === selectedVersion)) {
+        try {
+          const hydrated = await hydrateOfflinePackWithObjectUrls(localMatch);
+          if (controller.signal.aborted) {
+            revokeObjectUrls(hydrated.objectUrls);
+            return;
+          }
+          if (hydrated.pack) {
+            revokeObjectUrls(objectUrlsRef.current);
+            objectUrlsRef.current = hydrated.objectUrls;
+            setPack(hydrated.pack);
+            setIsOfflineSource(true);
+            setStatus("ready");
+            showedLocal = true;
+          }
+        } catch {
+          // Corrupt/evicted local copy falls through to network fetch honestly.
+        }
+      } else {
+        setPack(null);
+        setVersionList([]);
+      }
+
       try {
         const summaries = await fetchPackList(controller.signal);
         if (!Array.isArray(summaries) || summaries.length === 0) {
-          setPackList([]);
-          setStatus("empty");
+          if (!showedLocal) {
+            setPackList([]);
+            setStatus("empty");
+          }
           return;
         }
 
@@ -428,7 +524,9 @@ export default function App() {
           : await fetchPackById(targetId, controller.signal);
 
         if (!fullPack?.diagram?.parts?.length || !fullPack?.diagram?.traversal?.length) {
-          setStatus("empty");
+          if (!showedLocal) {
+            setStatus("empty");
+          }
           return;
         }
 
@@ -439,11 +537,18 @@ export default function App() {
           setVersionList([]);
         }
 
+        revokeObjectUrls(objectUrlsRef.current);
+        objectUrlsRef.current = [];
         setPack(fullPack);
+        setIsOfflineSource(false);
         setStatus("ready");
       } catch (err) {
         // React StrictMode aborts the first mount fetch in dev; ignore intentional cancellation.
         if (err.name === "AbortError") {
+          return;
+        }
+        // Never treat offline network failure as fatal if a valid installed copy is already active.
+        if (showedLocal) {
           return;
         }
         setErrorMessage(
@@ -733,6 +838,153 @@ export default function App() {
     updateLearnerUrl(pack.id, Number.isInteger(nextVersion) && nextVersion >= 1 ? nextVersion : null);
   }
 
+  async function handleSaveOffline() {
+    if (!pack) {
+      return;
+    }
+    const targetVersion =
+      selectedVersion ?? packList.find((item) => item.id === pack.id)?.latestVersion ?? 1;
+    offlineAbortRef.current?.abort();
+    const controller = new AbortController();
+    offlineAbortRef.current = controller;
+    setOfflineError("");
+    setOfflineProgress({ stage: "manifest", completedBytes: 0, totalBytes: 0, version: targetVersion });
+    try {
+      await saveLessonPackOffline(pack.id, targetVersion, {
+        signal: controller.signal,
+        onProgress: setOfflineProgress,
+      });
+      const updated = await listInstalledOfflinePacks();
+      setInstalledOfflinePacks(updated);
+      setOfflineProgress(null);
+      announceNow(
+        uiLang === "hi"
+          ? `पाठ v${targetVersion} ऑफ़लाइन सहेजा गया।`
+          : `Saved lesson pack v${targetVersion} offline.`
+      );
+    } catch (err) {
+      setOfflineProgress(null);
+      if (err?.name === "AbortError") {
+        announceNow(
+          uiLang === "hi"
+            ? "ऑफ़लाइन सहेजना रद्द किया गया। पिछली सही प्रति सुरक्षित है।"
+            : "Offline download cancelled. Any previous valid copy remains intact."
+        );
+        return;
+      }
+      const msg = err instanceof Error ? err.message : "Offline installation failed.";
+      setOfflineError(msg);
+      announceNow(msg);
+    } finally {
+      if (offlineAbortRef.current === controller) {
+        offlineAbortRef.current = null;
+      }
+    }
+  }
+
+  function handleCancelOffline() {
+    offlineAbortRef.current?.abort();
+  }
+
+  async function handleRemoveOfflinePack() {
+    if (!pack) {
+      return;
+    }
+    offlineAbortRef.current?.abort();
+    try {
+      await removeOfflinePack(pack.id);
+      const updated = await listInstalledOfflinePacks();
+      setInstalledOfflinePacks(updated);
+      revokeObjectUrls(objectUrlsRef.current);
+      objectUrlsRef.current = [];
+      setIsOfflineSource(false);
+      setOfflineError("");
+      announceNow(
+        uiLang === "hi"
+          ? "सहेजा गया ऑफ़लाइन पाठ हटा दिया गया।"
+          : "Removed saved offline lesson pack."
+      );
+    } catch (err) {
+      setOfflineError(err instanceof Error ? err.message : "Could not remove offline pack.");
+    }
+  }
+
+  function handleClearAllLocalProgress() {
+    resetPracticeProgress();
+    try {
+      localStorage.removeItem(LAST_SECTION_KEY);
+    } catch {
+      // Safe ignore when storage is unavailable.
+    }
+    setVisitedIds(new Set());
+    announceNow(
+      uiLang === "hi"
+        ? "स्थानीय अभ्यास प्रगति, पिछला अनुभाग और देखे गए भाग साफ़ कर दिए गए।"
+        : "Cleared local practice progress, last section, and visited marks."
+    );
+  }
+
+  async function handleClearThisPhone() {
+    offlineAbortRef.current?.abort();
+    audioRef.current?.stop("clear_phone");
+    resetPracticeProgress();
+    try {
+      localStorage.removeItem(LAST_SECTION_KEY);
+      localStorage.removeItem(AUDIO_PREFS_KEY);
+    } catch {
+      // Safe ignore when storage is unavailable.
+    }
+    try {
+      await clearAllOfflineStorage();
+    } catch (err) {
+      setOfflineError(err instanceof Error ? err.message : "Could not clear offline storage.");
+      return;
+    }
+    revokeObjectUrls(objectUrlsRef.current);
+    objectUrlsRef.current = [];
+    setInstalledOfflinePacks([]);
+    setIsOfflineSource(false);
+    setVisitedIds(new Set());
+    setOfflineError("");
+    announceNow(
+      uiLang === "hi"
+        ? "इस फ़ोन से सभी सहेजे गए पाठ, प्रगति और प्राथमिकताएँ हटा दी गईं।"
+        : "Cleared all saved offline packs, progress, and preferences from this phone."
+    );
+  }
+
+  function handleJumpToSection(section) {
+    if (!pack || !section) return;
+    writeSavedLastSection(pack.id, section.id);
+    const targetEl = document.getElementById(sectionAnchorForKind(section.kind));
+    if (targetEl) {
+      targetEl.scrollIntoView({ block: "center" });
+      if (targetEl.tabIndex < 0) targetEl.tabIndex = -1;
+      targetEl.focus();
+    }
+    announceNow(
+      uiLang === "hi"
+        ? `${section.titleHi} अनुभाग खोला गया।`
+        : `Opened section ${section.titleEn || section.titleHi}.`
+    );
+  }
+
+  function handleListenOverview() {
+    if (!pack) return;
+    audioRef.current?.playClip({
+      clipId: "overview",
+      audioAsset: findReviewedAudioAsset(pack, "overview"),
+      text: pack.overviewHi,
+    });
+    announceNow(pack.overviewHi);
+  }
+
+  const activeInstalledCopy = pack
+    ? installedOfflinePacks.find((item) => item.packId === pack.id) ?? null
+    : null;
+  const lastSectionId = pack ? readSavedLastSection(pack.id) : null;
+  const lastSection =
+    pack?.sections?.find((item) => item.id === lastSectionId) ?? null;
   const route = circuitModel?.route ?? [];
   const selectedPartId = started ? route[stepIndex] : null;
   const selectedPart = selectedPartId ? circuitModel?.partsById.get(selectedPartId) : null;
@@ -791,6 +1043,34 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {swUpdateReady && (
+        <section className="card update-banner" role="region" aria-label={uiLang === "hi" ? "ऐप अपडेट उपलब्ध" : "App update ready"}>
+          <p>
+            <strong>
+              {uiLang === "hi"
+                ? "ऐप का नया संस्करण तैयार है। आपका चालू पाठ अपने-आप बंद नहीं होगा।"
+                : "A new app version is ready. Your current reading session will not reload automatically."}
+            </strong>
+          </p>
+          <div className="button-row">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => swHandleRef.current?.applyUpdate()}
+            >
+              {uiLang === "hi" ? "अभी अपडेट करें" : "Update app now"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-quiet"
+              onClick={() => setSwUpdateReady(false)}
+            >
+              {uiLang === "hi" ? "बाद में" : "Later"}
+            </button>
+          </div>
+        </section>
+      )}
 
       {viewMode === "studio" ? (
         <Studio
@@ -892,6 +1172,113 @@ export default function App() {
               </p>
             </section>
 
+            <section className="card offline-card" aria-label={uiLang === "hi" ? "ऑफ़लाइन पाठ प्रबंधन" : "Offline lesson manager"}>
+              <div className="chapter-top-row">
+                <p className="math-meta-line">
+                  <strong>
+                    {isOfflineSource
+                      ? uiLang === "hi"
+                        ? "स्रोत स्थिति: इंस्टॉल की गई ऑफ़लाइन प्रति"
+                        : "Source state: Installed offline copy"
+                      : uiLang === "hi"
+                      ? "स्रोत स्थिति: लाइव स्थानीय सर्वर"
+                      : "Source state: Live local server"}
+                  </strong>
+                  {activeInstalledCopy ? (
+                    <>
+                      {" "}
+                      · v{activeInstalledCopy.version} ({activeInstalledCopy.versionTag}) ·{" "}
+                      {formatBytes(activeInstalledCopy.totalBytes)}
+                    </>
+                  ) : null}
+                </p>
+                {activeInstalledCopy && (
+                  <span className="status-chip status-chip-generation">
+                    {activeInstalledCopy.hasFullAudio
+                      ? uiLang === "hi"
+                        ? "पूर्ण हिन्दी ऑडियो"
+                        : "Full Hindi audio"
+                      : uiLang === "hi"
+                      ? "केवल पाठ + आरेख (ऑडियो क्लिप नहीं)"
+                      : "Text-only (missing audio clips)"}
+                  </span>
+                )}
+              </div>
+
+              {activeInstalledCopy && !activeInstalledCopy.hasFullAudio && activeInstalledCopy.missingEssentialClipIds?.length > 0 && (
+                <p className="hint">
+                  {uiLang === "hi"
+                    ? `अपूर्ण ऑडियो क्लिप: ${activeInstalledCopy.missingEssentialClipIds.length} आवश्यक क्लिप शामिल नहीं हैं।`
+                    : `Missing essential audio clips: ${activeInstalledCopy.missingEssentialClipIds.length}.`}
+                </p>
+              )}
+
+              {storageStatus && !storageStatus.supported && (
+                <p className="hint">
+                  {uiLang === "hi"
+                    ? "इस ब्राउज़र में IndexedDB उपलब्ध नहीं है; ऑफ़लाइन इंस्टॉल अक्षम है।"
+                    : "IndexedDB is unavailable in this browser; offline install is disabled."}
+                </p>
+              )}
+              {storageStatus?.lowQuota && (
+                <p className="hint">
+                  {uiLang === "hi"
+                    ? `चेतावनी: ब्राउज़र स्टोरेज कम है (${formatBytes(storageStatus.availableBytes)} शेष)।`
+                    : `Warning: Low browser storage quota (${formatBytes(storageStatus.availableBytes)} remaining).`}
+                </p>
+              )}
+
+              {offlineProgress && (
+                <p className="audio-active-line" role="status" aria-live="polite">
+                  {uiLang === "hi" ? "डाउनलोड चरण" : "Stage"}: {offlineProgress.stage} ·{" "}
+                  {formatBytes(offlineProgress.completedBytes)} / {formatBytes(offlineProgress.totalBytes)}
+                </p>
+              )}
+
+              {offlineError && (
+                <p className="error-card studio-alert" role="alert">
+                  {offlineError}
+                </p>
+              )}
+
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={Boolean(offlineProgress) || storageStatus?.supported === false}
+                  onClick={handleSaveOffline}
+                >
+                  {offlineError
+                    ? uiLang === "hi"
+                      ? "फिर प्रयास करें (ऑफ़लाइन सहेजें)"
+                      : "Retry save offline"
+                    : activeInstalledCopy
+                    ? uiLang === "hi"
+                      ? "ऑफ़लाइन प्रति अपडेट करें"
+                      : "Update offline copy"
+                    : uiLang === "hi"
+                    ? "पाठ ऑफ़लाइन सहेजें"
+                    : "Save lesson offline"}
+                </button>
+                {offlineProgress && (
+                  <button type="button" className="btn btn-quiet" onClick={handleCancelOffline}>
+                    {uiLang === "hi" ? "रद्द करें" : "Cancel"}
+                  </button>
+                )}
+                {activeInstalledCopy && (
+                  <button type="button" className="btn btn-quiet" onClick={handleRemoveOfflinePack}>
+                    {uiLang === "hi" ? "सहेजा गया पाठ हटाएँ" : "Remove pack"}
+                  </button>
+                )}
+                <button type="button" className="btn btn-quiet" onClick={handleClearAllLocalProgress}>
+                  {uiLang === "hi" ? "स्थानीय प्रगति साफ़ करें" : "Clear progress"}
+                </button>
+                <button type="button" className="btn btn-quiet" onClick={handleClearThisPhone}>
+                  {uiLang === "hi" ? "इस फ़ोन का पूरा डेटा साफ़ करें" : "Clear this phone"}
+                </button>
+              </div>
+            </section>
+
             <section className="card hero-card">
               <h1 className="lesson-title" lang={uiLang === "hi" ? "hi" : "en"}>
                 {uiLang === "hi" ? pack.titleHi : pack.titleEn}
@@ -939,6 +1326,59 @@ export default function App() {
                 </>
               )}
             </section>
+
+            {Array.isArray(pack.sections) && pack.sections.length > 0 && (
+              <section
+                className="card section-jump-card"
+                aria-label={uiLang === "hi" ? "अध्याय अनुभाग नेविगेशन" : "Chapter sections navigation"}
+              >
+                <div className="chapter-top-row">
+                  <h2 className="math-sub-heading">
+                    {uiLang === "hi" ? "अध्याय अनुभाग" : "Chapter Sections"}
+                  </h2>
+                  {pack.coverage && (
+                    <span className="status-chip status-chip-teacher">
+                      {uiLang === "hi" ? pack.coverage.scopeLabelHi : pack.coverage.scopeLabelEn}
+                    </span>
+                  )}
+                </div>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleListenOverview}
+                  >
+                    {uiLang === "hi" ? "परिचय सुनें" : "Listen to overview"}
+                  </button>
+                  {lastSection && (
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      onClick={() => handleJumpToSection(lastSection)}
+                    >
+                      {uiLang === "hi"
+                        ? `पिछले अनुभाग पर लौटें: ${lastSection.titleHi}`
+                        : `Resume: ${lastSection.titleEn || lastSection.titleHi}`}
+                    </button>
+                  )}
+                </div>
+                <div className="button-row">
+                  {[...pack.sections]
+                    .sort((a, b) => a.order - b.order)
+                    .map((sec) => (
+                      <button
+                        key={sec.id}
+                        type="button"
+                        className="btn btn-quiet"
+                        onClick={() => handleJumpToSection(sec)}
+                      >
+                        {sec.order}. {uiLang === "hi" ? sec.titleHi : sec.titleEn || sec.titleHi}
+                        {sec.sourcePage ? ` (p${sec.sourcePage})` : ""}
+                      </button>
+                    ))}
+                </div>
+              </section>
+            )}
 
             <Circuit
               model={circuitModel}

@@ -1,16 +1,24 @@
 // Local teacher authoring workspace for approved PDF uploads, cropping, and strict AI drafts.
 import { useRef, useState } from "react";
 import {
+  addChapterRegion,
+  createChapterJob,
   createReviewFromDraft,
   cropStudioPage,
   deleteStudioPdf,
+  discoverChapterPage,
   fetchPackList,
   fetchStudioPage,
   fetchStudioReview,
   generateStudioDraft,
+  listChapterJobs,
   listStudioReviews,
+  processNextChapterItem,
+  publishChapterPack,
+  retryChapterRegion,
   runStudioOcr,
   seedFaultDemoReview,
+  updateChapterLedger,
   uploadStudioPdf,
 } from "./api.js";
 import Review from "./Review.jsx";
@@ -153,6 +161,18 @@ export default function Studio({ onBackToLesson, onOpenReleasedLesson }) {
   const [reviewList, setReviewList] = useState([]);
   const [activeReview, setActiveReview] = useState(null);
 
+  const [chapterJobs, setChapterJobs] = useState([]);
+  const [activeChapter, setActiveChapter] = useState(null);
+  const [chapTitleHi, setChapTitleHi] = useState("अध्याय 11: विद्युत (चयनित गतिविधियाँ)");
+  const [chapTitleEn, setChapTitleEn] = useState("Chapter 11: Vidyut (Selected activities)");
+  const [chapTotalPages, setChapTotalPages] = useState(2);
+  const [chapExpectedCount, setChapExpectedCount] = useState(3);
+  const [chapCandidates, setChapCandidates] = useState([]);
+  const [chapReviewMinutes, setChapReviewMinutes] = useState(0);
+  const [chapMissingNote, setChapMissingNote] = useState("");
+  const [chapOverviewHi, setChapOverviewHi] = useState("");
+  const [chapApproveChecked, setChapApproveChecked] = useState(false);
+
   const previewImgRef = useRef(null);
   const dragStartRef = useRef(null);
   const draftRequestSeqRef = useRef(0);
@@ -161,6 +181,204 @@ export default function Studio({ onBackToLesson, onOpenReleasedLesson }) {
   const cropError = validateCropValues(crop);
   const isManualCorrection = pageData !== null && editedText !== pageData.extractedText;
   const isGeneratingDraft = draftStatus === "generating";
+
+  async function handleRefreshChapters() {
+    if (!hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const jobs = await listChapterJobs(token.trim());
+      setChapterJobs(jobs);
+      if (activeChapter) {
+        const match = jobs.find((j) => j.jobId === activeChapter.jobId);
+        if (match) {
+          setActiveChapter(match);
+        }
+      }
+      setStatusMessage(`Loaded ${jobs.length} chapter index job(s) from SQLite.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not load chapter jobs.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateChapter() {
+    if (!hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const created = await createChapterJob(
+        {
+          docId: docMeta?.docId || "manual_chapter_index",
+          titleHi: chapTitleHi.trim() || "अध्याय 11: विद्युत",
+          titleEn: chapTitleEn.trim() || "Chapter 11: Vidyut",
+          totalPages: Number(docMeta?.pageCount || chapTotalPages) || 1,
+          educatorExpectedElements: Number(chapExpectedCount) || 0,
+        },
+        token.trim()
+      );
+      setActiveChapter(created);
+      setChapterJobs((prev) => [created, ...prev]);
+      setChapReviewMinutes(created.reviewMinutes || 0);
+      setChapExpectedCount(created.educatorExpectedElements || 0);
+      setStatusMessage(`Created chapter job ${created.jobId} (resumable in SQLite).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not create chapter job.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDiscoverCandidates() {
+    if (!activeChapter || !hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const res = await discoverChapterPage(
+        activeChapter.jobId,
+        { pageNumber: Number(pageNumber) || 1, extractedText: editedText || "" },
+        token.trim()
+      );
+      setChapCandidates(res.candidates || []);
+      setActiveChapter(res.job);
+      setStatusMessage(`Found ${(res.candidates || []).length} candidate region(s) on page ${pageNumber}. Confirm before queuing.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Candidate discovery failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleQueueCandidate(cand, order) {
+    if (!activeChapter || !hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const updated = await addChapterRegion(
+        activeChapter.jobId,
+        {
+          pageNumber: cand.pageNumber,
+          kind: cand.kind,
+          titleHi: cand.titleHi,
+          box: cand.box,
+          readingOrder: order,
+          extractedHint: cand.extractedHint || "",
+        },
+        token.trim()
+      );
+      setActiveChapter(updated);
+      setStatusMessage(`Queued ${cand.kind} region on page ${cand.pageNumber} (order ${order}).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not queue region.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleProcessNextChapter() {
+    if (!activeChapter || !hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const res = await processNextChapterItem(activeChapter.jobId, token.trim());
+      setActiveChapter(res.job);
+      setStatusMessage(
+        res.processed
+          ? `Processed ${res.processed.regionId} (${res.processed.status}${res.reused ? ", reused reviewed item" : ""}).`
+          : "No queued items remaining."
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Process next failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRetryChapterRegion(regionId) {
+    if (!activeChapter || !hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const updated = await retryChapterRegion(activeChapter.jobId, regionId, token.trim());
+      setActiveChapter(updated);
+      setStatusMessage(`Re-queued failed region ${regionId}.`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Retry failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveChapterLedger() {
+    if (!activeChapter || !hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const notes = chapMissingNote
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const updated = await updateChapterLedger(
+        activeChapter.jobId,
+        {
+          educatorExpectedElements: Number(chapExpectedCount) || 0,
+          reviewMinutes: Number(chapReviewMinutes) || 0,
+          missingNotes: notes.length > 0 ? notes : activeChapter.missingNotes || [],
+        },
+        token.trim()
+      );
+      setActiveChapter(updated);
+      setChapMissingNote("");
+      setStatusMessage("Updated educator-defined coverage ledger.");
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not update ledger.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePublishChapter() {
+    if (!activeChapter || !hasToken) {
+      return;
+    }
+    setBusy(true);
+    setErrorMessage("");
+    try {
+      const res = await publishChapterPack(
+        activeChapter.jobId,
+        {
+          overviewHi: chapOverviewHi.trim() || `${activeChapter.titleHi} — ${activeChapter.coverage.scopeLabelHi}`,
+          approvalConfirmed: chapApproveChecked,
+          actorRole: "teacher_reviewer",
+        },
+        token.trim()
+      );
+      setActiveChapter(res.job);
+      setChapApproveChecked(false);
+      setStatusMessage(
+        `Published chapter pack ${res.packId} v${res.version} (${res.coverage.packageBytes} B, ${res.coverage.scopeLabelEn}).`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Chapter publish blocked.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function loadPage(targetDocId, targetPage) {
     // Invalidate any in-flight draft response from the previous page.
@@ -1270,6 +1488,274 @@ export default function Studio({ onBackToLesson, onOpenReleasedLesson }) {
           }}
         />
       )}
+
+      <section id="chapter-index-section" className="card studio-section">
+        <div className="studio-top-row">
+          <h2 className="section-heading">7. Chapter Index &amp; Coverage Ledger</h2>
+          <button
+            type="button"
+            className="btn btn-quiet"
+            disabled={busy || !hasToken}
+            onClick={handleRefreshChapters}
+          >
+            Load chapter jobs
+          </button>
+        </div>
+        <p className="hint">
+          Extends the same SQLite database and immutable pack registry with an explicit sequential
+          queue (one heavy job at a time — no background queue system). Coverage denominators are
+          always educator-defined, never model guesses alone.
+        </p>
+
+        <div className="studio-meta-grid">
+          <label className="studio-label">
+            Chapter title (Hindi)
+            <input
+              className="studio-input studio-num-full"
+              value={chapTitleHi}
+              onChange={(e) => setChapTitleHi(e.target.value)}
+            />
+          </label>
+          <label className="studio-label">
+            Chapter title (English)
+            <input
+              className="studio-input studio-num-full"
+              value={chapTitleEn}
+              onChange={(e) => setChapTitleEn(e.target.value)}
+            />
+          </label>
+          <label className="studio-label">
+            Actual pages in file
+            <input
+              type="number"
+              min="1"
+              className="studio-num-input studio-num-full"
+              value={docMeta?.pageCount ?? chapTotalPages}
+              onChange={(e) => setChapTotalPages(Number(e.target.value) || 1)}
+            />
+          </label>
+          <label className="studio-label">
+            Educator-defined expected elements
+            <input
+              type="number"
+              min="0"
+              className="studio-num-input studio-num-full"
+              value={chapExpectedCount}
+              onChange={(e) => setChapExpectedCount(Number(e.target.value) || 0)}
+            />
+          </label>
+        </div>
+        <div className="button-row">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy || !hasToken}
+            onClick={handleCreateChapter}
+          >
+            Create chapter job
+          </button>
+        </div>
+
+        {chapterJobs.length > 0 && (
+          <ul className="draft-list">
+            {chapterJobs.map((job) => (
+              <li key={job.jobId} className="draft-detail-card studio-inline-row">
+                <div>
+                  <p>
+                    <code>{job.jobId}</code> · <strong>{job.coverage.scopeLabelEn}</strong>
+                  </p>
+                  <p className="hint">
+                    Pages {job.coverage.pagesExamined}/{job.coverage.totalPagesInFile} · Published{" "}
+                    {job.coverage.publishedObjects}/{job.coverage.educatorExpectedElements}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  onClick={() => {
+                    setActiveChapter(job);
+                    setChapExpectedCount(job.educatorExpectedElements);
+                    setChapReviewMinutes(job.reviewMinutes);
+                  }}
+                >
+                  Open chapter
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {activeChapter && (
+          <div className="draft-detail-card">
+            <div className="studio-top-row">
+              <h3 className="subsection-heading">
+                Active Job: <code>{activeChapter.jobId}</code>
+              </h3>
+              <span className="status-chip status-chip-teacher">
+                {activeChapter.coverage.scopeLabelEn}
+              </span>
+            </div>
+
+            <div className="coverage-grid" aria-label="Coverage ledger">
+              <div className="coverage-stat">
+                <span className="hint">Total pages in file</span>
+                <strong>{activeChapter.coverage.totalPagesInFile}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Pages examined</span>
+                <strong>{activeChapter.coverage.pagesExamined}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Candidates identified</span>
+                <strong>{activeChapter.coverage.candidatesIdentified}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Educator expected</span>
+                <strong>{activeChapter.coverage.educatorExpectedElements}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Published objects</span>
+                <strong>{activeChapter.coverage.publishedObjects}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Missing / unsupported</span>
+                <strong>{activeChapter.coverage.missingOrUnsupported.length}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Review minutes</span>
+                <strong>{activeChapter.coverage.reviewMinutes}</strong>
+              </div>
+              <div className="coverage-stat">
+                <span className="hint">Package bytes</span>
+                <strong>{activeChapter.coverage.packageBytes} B</strong>
+              </div>
+            </div>
+
+            <div className="button-row">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy || !hasToken}
+                onClick={handleDiscoverCandidates}
+              >
+                Discover candidates on page {pageNumber}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || !hasToken}
+                onClick={handleProcessNextChapter}
+              >
+                Process next
+              </button>
+            </div>
+
+            {chapCandidates.length > 0 && (
+              <ul className="draft-list">
+                {chapCandidates.map((cand, idx) => (
+                  <li key={`${cand.pageNumber}-${cand.kind}-${idx}`} className="draft-detail-card studio-inline-row">
+                    <span>
+                      p{cand.pageNumber} · <strong>{cand.kind}</strong>: {cand.titleHi}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      onClick={() => handleQueueCandidate(cand, (activeChapter.items?.length ?? 0) + idx + 1)}
+                    >
+                      Queue region
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {activeChapter.items?.length > 0 && (
+              <ul className="draft-list">
+                {activeChapter.items.map((item) => (
+                  <li key={item.regionId} className="draft-detail-card studio-inline-row">
+                    <div>
+                      <p>
+                        #{item.readingOrder} · <code>{item.regionId}</code> (p{item.pageNumber},{" "}
+                        {item.kind}) · <strong>{item.status}</strong>
+                        {item.reusedFromRegionId ? ` (reused ${item.reusedFromRegionId})` : ""}
+                      </p>
+                      <p className="hint" lang="hi">{item.titleHi}</p>
+                      {item.errorDetail && <p className="audio-warning-line">{item.errorDetail}</p>}
+                    </div>
+                    {item.status === "failed" && (
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        onClick={() => handleRetryChapterRegion(item.regionId)}
+                      >
+                        Retry region
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="studio-meta-grid">
+              <label className="studio-label">
+                Review minutes
+                <input
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  className="studio-num-input studio-num-full"
+                  value={chapReviewMinutes}
+                  onChange={(e) => setChapReviewMinutes(Number(e.target.value) || 0)}
+                />
+              </label>
+              <label className="studio-label">
+                Missing/unsupported notes (comma-separated)
+                <input
+                  className="studio-input studio-num-full"
+                  value={chapMissingNote}
+                  onChange={(e) => setChapMissingNote(e.target.value)}
+                  placeholder="e.g. Fig 11.4 blurry"
+                />
+              </label>
+            </div>
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={busy}
+              onClick={handleSaveChapterLedger}
+            >
+              Save coverage ledger
+            </button>
+
+            <label className="studio-label">
+              Chapter overview (Hindi)
+              <input
+                className="studio-input studio-num-full"
+                lang="hi"
+                value={chapOverviewHi}
+                onChange={(e) => setChapOverviewHi(e.target.value)}
+                placeholder="अध्याय 11 की चयनित गतिविधियों का संक्षिप्त परिचय।"
+              />
+            </label>
+            <label className="review-checkbox-row">
+              <input
+                type="checkbox"
+                checked={chapApproveChecked}
+                onChange={(e) => setChapApproveChecked(e.target.checked)}
+              />
+              <span>I approve all reviewed objects, page references, and the coverage scope label before release.</span>
+            </label>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy || !chapApproveChecked}
+              onClick={handlePublishChapter}
+            >
+              Publish chapter pack
+            </button>
+          </div>
+        )}
+      </section>
     </main>
   );
 }

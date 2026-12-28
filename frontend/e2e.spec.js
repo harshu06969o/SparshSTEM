@@ -1,5 +1,6 @@
 // Lightweight Playwright smoke suite covering startup, accessible nav, retry, audio guards, and mobile viewport.
 import { expect, test } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
 
 test("startup, switching parts by accessible name, and closed-loop stop", async ({ page }) => {
   await page.goto("/");
@@ -1394,4 +1395,305 @@ test("Tutor handles opt-in, ammeter query, outside chapter, backend unavailable,
   await expect(tutorCard.locator(".tutor-faq-answer")).toContainText("लाइव AI नहीं");
   await page.getByRole("button", { name: "पाठ शुरू करें" }).click();
   await expect(page.getByRole("heading", { level: 2, name: /विद्युत सेल/ })).toBeVisible();
+});
+
+test("Offline manager installs pack, survives corrupt upgrade, works offline, and removes cleanly", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const offlineCard = page.locator(".offline-card");
+  await expect(offlineCard).toBeVisible();
+
+  // Install original demo v1 offline into IndexedDB.
+  await offlineCard.getByRole("button", { name: "पाठ ऑफ़लाइन सहेजें" }).click();
+  await expect(offlineCard).toContainText("केवल पाठ + आरेख");
+  await expect(offlineCard).toContainText("v1");
+
+  // Confirm NO private teacher data exists in IndexedDB or Cache Storage.
+  const teacherLeakCheck = await page.evaluate(async () => {
+    const req = indexedDB.open("sparshstem_offline_v1", 1);
+    const records = await new Promise((resolve) => {
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction("installed_packs", "readonly");
+        const getAll = tx.objectStore("installed_packs").getAll();
+        getAll.onsuccess = () => {
+          db.close();
+          resolve(getAll.result || []);
+        };
+      };
+      req.onerror = () => resolve([]);
+    });
+    const text = JSON.stringify(records);
+    return {
+      count: records.length,
+      hasTeacherKey: /studioToken|rawPdf|reviewNotes|sourceDocId|draftId/.test(text),
+    };
+  });
+  expect(teacherLeakCheck.count).toBe(1);
+  expect(teacherLeakCheck.hasTeacherKey).toBe(false);
+
+  // Simulate corrupt/interrupted v2 upgrade (SHA-256 mismatch) -> v1 must survive untouched.
+  await page.route("**/api/packs/vidyut-demo-simple-circuit/versions/1/manifest", async (route) => {
+    const real = await route.fetch();
+    const json = await real.json();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ...json, packSha256: "0".repeat(64) }),
+    });
+  });
+  await offlineCard.getByRole("button", { name: "ऑफ़लाइन प्रति अपडेट करें" }).click();
+  await expect(offlineCard.getByRole("alert")).toContainText("SHA-256 mismatch");
+  await expect(offlineCard).toContainText("v1");
+
+  // Simulate API stopped/offline and reload: cold start serves installed v1 copy immediately.
+  await page.unroute("**/api/packs/vidyut-demo-simple-circuit/versions/1/manifest");
+  await page.route("**/api/**", (route) => route.abort());
+  await page.reload();
+  await expect(page.locator(".offline-card")).toContainText("इंस्टॉल की गई ऑफ़लाइन प्रति");
+
+  // Circuit, switch reset, graph, math, and practice all work with backend aborted.
+  await page.getByRole("button", { name: "पाठ शुरू करें" }).click();
+  await expect(page.getByRole("heading", { level: 2, name: /विद्युत सेल/ })).toBeVisible();
+  await page.getByRole("button", { name: "पता नहीं / छोड़ें" }).click();
+  await page.locator(".experiment-card").getByRole("button", { name: "रीसेट करें", exact: true }).click();
+  await expect(page.locator(".graph-card")).toContainText("5 Ω");
+  await expect(page.locator(".math-card .math-plain-fallback")).toContainText("V = I × R");
+  await page.locator(".practice-card").getByRole("radio", { name: "विद्युत धारा (एम्पियर में)" }).check();
+  await page.locator(".practice-card").getByRole("button", { name: "उत्तर जाँचें" }).click();
+  await expect(page.locator(".practice-card")).toContainText("सही उत्तर");
+
+  // Remove installed pack -> reloading offline lands in honest no-pack error state.
+  await page.locator(".offline-card").getByRole("button", { name: "सहेजा गया पाठ हटाएँ" }).click();
+  await page.reload();
+  await expect(page.getByRole("heading", { level: 1, name: "पाठ लोड नहीं हो सका" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "दोबारा प्रयास करें" })).toBeVisible();
+});
+
+test("Chapter index publishes multi-page pack with section jump, resume, and offline reopen", async ({
+  page,
+  request,
+}) => {
+  const token = process.env.E2E_STUDIO_TOKEN || "";
+  const headers = { Authorization: `Bearer ${token}` };
+
+  // Create a 2-page chapter job with educator expected elements = 4 (partial!).
+  const jobResp = await request.post("http://127.0.0.1:8010/api/studio/chapters", {
+    headers,
+    data: {
+      docId: "e2e_ch11_doc",
+      titleHi: "अध्याय 11: विद्युत (चयनित गतिविधियाँ)",
+      titleEn: "Chapter 11: Vidyut (Selected activities)",
+      totalPages: 2,
+      educatorExpectedElements: 4,
+    },
+  });
+  expect(jobResp.ok()).toBe(true);
+  const job = await jobResp.json();
+  const jobId = job.jobId;
+
+  // Queue & approve circuit (p1), graph (p2), and equation (p2).
+  await request.post(`http://127.0.0.1:8010/api/studio/chapters/${jobId}/regions`, {
+    headers,
+    data: { regionId: "c1", pageNumber: 1, kind: "circuit", titleHi: "सरल परिपथ", box: [0.1, 0.1, 0.8, 0.3], readingOrder: 1 },
+  });
+  await request.post(`http://127.0.0.1:8010/api/studio/chapters/${jobId}/regions`, {
+    headers,
+    data: { regionId: "g1", pageNumber: 2, kind: "graph", titleHi: "V–I आरेख", box: [0.1, 0.2, 0.7, 0.3], readingOrder: 2 },
+  });
+  await request.post(`http://127.0.0.1:8010/api/studio/chapters/${jobId}/regions`, {
+    headers,
+    data: { regionId: "e1", pageNumber: 2, kind: "equation", titleHi: "ओम का नियम", box: [0.1, 0.6, 0.7, 0.2], readingOrder: 3 },
+  });
+
+  const samplePack = await (await request.get("http://127.0.0.1:8010/api/packs/vidyut-demo-simple-circuit")).json();
+  await request.post(`http://127.0.0.1:8010/api/studio/chapters/${jobId}/regions/c1/approve`, {
+    headers,
+    data: { payload: samplePack.diagram },
+  });
+  await request.post(`http://127.0.0.1:8010/api/studio/chapters/${jobId}/regions/g1/approve`, {
+    headers,
+    data: {
+      payload: {
+        titleHi: "5 Ω V–I आरेख (पृष्ठ 2)",
+        xLabelHi: "धारा (I)",
+        yLabelHi: "विभवांतर (V)",
+        xUnitEn: "A",
+        yUnitEn: "V",
+        points: [[0, 0], [0.2, 1], [0.4, 2], [0.6, 3]],
+        slopeDirection: "increasing",
+        isQualitative: false,
+        provenance: "reviewed_pack",
+        summaryHi: "धारा बढ़ने पर विभवांतर बढ़ता है।",
+      },
+    },
+  });
+  await request.post(`http://127.0.0.1:8010/api/studio/chapters/${jobId}/regions/e1/approve`, {
+    headers,
+    data: {
+      payload: {
+        titleHi: "ओम का नियम (पृष्ठ 2)",
+        mathml: "<math><mi>V</mi><mo>=</mo><mi>I</mi><mo>×</mo><mi>R</mi></math>",
+        spokenHi: "वी बराबर आई गुणा आर।",
+        provenance: "reviewed_pack",
+      },
+    },
+  });
+
+  const pubResp = await request.post(`http://127.0.0.1:8010/api/studio/chapters/${jobId}/publish`, {
+    headers,
+    data: { overviewHi: "अध्याय 11 की चयनित गतिविधियाँ।", approvalConfirmed: true },
+  });
+  expect(pubResp.ok()).toBe(true);
+  const pub = await pubResp.json();
+  expect(pub.coverage.scopeLabelEn).toBe("Selected activities from Chapter 11");
+
+  // Open as learner, check partial scope label, page evidence, jump, resume, and offline reopen.
+  await page.goto(`/?pack=${pub.packId}`);
+  const secCard = page.locator(".section-jump-card");
+  await expect(secCard).toContainText("अध्याय 11 से चयनित गतिविधियाँ");
+  await expect(secCard).toContainText("सरल परिपथ (p1)");
+  await expect(secCard).toContainText("V–I आरेख (p2)");
+  await expect(secCard).toContainText("ओम का नियम (p2)");
+  await secCard.getByRole("button", { name: /V–I आरेख \(p2\)/ }).click();
+  await expect(secCard.getByRole("button", { name: /पिछले अनुभाग पर लौटें/ })).toBeVisible();
+
+  await page.locator(".offline-card").getByRole("button", { name: "पाठ ऑफ़लाइन सहेजें" }).click();
+  await expect(page.locator(".offline-card")).toContainText("v1");
+
+  await page.route("**/api/**", (route) => route.abort());
+  await page.reload();
+  await expect(page.locator(".offline-card")).toContainText("इंस्टॉल की गई ऑफ़लाइन प्रति");
+  await expect(page.locator(".section-jump-card")).toContainText("अध्याय 11 से चयनित गतिविधियाँ");
+  await expect(page.locator(".graph-card")).toContainText("5 Ω");
+  await expect(page.locator(".math-card")).toContainText("V = I × R");
+});
+
+test("axe audit passes serious/critical rules, 360px/200% zoom, no audio/vibration, and clear phone", async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext({
+    viewport: { width: 360, height: 800 },
+    reducedMotion: "reduce",
+    contrast: "more",
+    serviceWorkers: "block",
+  });
+  try {
+    const page = await ctx.newPage();
+    await page.addInitScript(() => {
+      delete window.speechSynthesis;
+      window.SpeechSynthesisUtterance = undefined;
+      Object.defineProperty(navigator, "vibrate", { value: undefined, configurable: true });
+    });
+
+    await page.goto("/");
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+
+    // Automated axe-core scan is a regression guard, NOT full accessibility certification.
+    const overviewScan = await new AxeBuilder({ page }).analyze();
+    const severeOverview = overviewScan.violations.filter(
+      (v) => v.impact === "serious" || v.impact === "critical"
+    );
+    expect(severeOverview).toEqual([]);
+
+    await page.getByRole("button", { name: "पाठ शुरू करें" }).click();
+    await page.setViewportSize({ width: 640, height: 400 }); // ~200% zoom equivalent
+    const hasHScroll = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1
+    );
+    expect(hasHScroll).toBe(false);
+
+    const startedScan = await new AxeBuilder({ page }).analyze();
+    const severeStarted = startedScan.violations.filter(
+      (v) => v.impact === "serious" || v.impact === "critical"
+    );
+    expect(severeStarted).toEqual([]);
+
+    // Install pack + write local keys, then verify "Clear this phone" removes everything.
+    await page.locator(".offline-card").getByRole("button", { name: "पाठ ऑफ़लाइन सहेजें" }).click();
+    await expect(page.locator(".offline-card")).toContainText("v1");
+    await page.evaluate(() => {
+      localStorage.setItem("sparshstem.practiceProgress.v1", '{"firstAttempts":{"q":true},"retries":{}}');
+      localStorage.setItem("sparshstem.lastSection.v1", '{"vidyut-demo-simple-circuit":"sec_1"}');
+      localStorage.setItem("sparshstem.audioPrefs.v1", '{"narrationEnabled":true,"rate":1.25}');
+    });
+
+    await page.locator(".offline-card").getByRole("button", { name: "इस फ़ोन का पूरा डेटा साफ़ करें" }).click();
+    await expect(page.locator(".offline-card")).toContainText("पाठ ऑफ़लाइन सहेजें");
+
+    const leftovers = await page.evaluate(async () => {
+      const req = indexedDB.open("sparshstem_offline_v1", 1);
+      const count = await new Promise((resolve) => {
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction("installed_packs", "readonly");
+          const getAll = tx.objectStore("installed_packs").getAll();
+          getAll.onsuccess = () => {
+            db.close();
+            resolve((getAll.result || []).length);
+          };
+        };
+        req.onerror = () => resolve(-1);
+      });
+      return {
+        practice: localStorage.getItem("sparshstem.practiceProgress.v1"),
+        lastSection: localStorage.getItem("sparshstem.lastSection.v1"),
+        audioPrefs: localStorage.getItem("sparshstem.audioPrefs.v1"),
+        installedCount: count,
+      };
+    });
+    expect(leftovers).toEqual({
+      practice: null,
+      lastSection: null,
+      audioPrefs: null,
+      installedCount: 0,
+    });
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Practice optional evaluation mode locks hints and feedback until both conditions finish", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const practiceCard = page.locator(".practice-card");
+
+  // Normal practice still allows hints & immediate checks when evaluation mode is OFF.
+  await expect(practiceCard.getByRole("button", { name: "संकेत लें" })).toBeEnabled();
+
+  // Turn ON local-only evaluation mode -> hints lock, status stays honest, feedback deferred.
+  await practiceCard.getByRole("checkbox", { name: /मूल्यांकन मोड/ }).check();
+  await expect(practiceCard).toContainText("No participant results yet");
+  await expect(practiceCard.getByRole("button", { name: "संकेत लें" })).toBeDisabled();
+
+  await practiceCard.getByRole("radio", { name: "विद्युत धारा (एम्पियर में)" }).check();
+  await practiceCard.getByRole("button", { name: "उत्तर जाँचें" }).click();
+  await expect(practiceCard).toContainText("दर्ज उत्तर (सत्र मेमोरी): 1");
+  await expect(practiceCard.locator(".practice-score-grid")).toContainText("पहली बार सही: 0 / 0");
+
+  // Explicitly unlock after both conditions finish -> hints re-enable.
+  await practiceCard.getByRole("button", { name: "दोनों सत्र पूरे — उत्तर दिखाएँ" }).click();
+  await expect(practiceCard.getByRole("button", { name: "संकेत लें" })).toBeEnabled();
+});
+
+test("Teacher-only evidence view shows honest pending telemetry, separated bands, and cost illustration", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "शिक्षक स्टूडियो" }).click();
+  await page.getByLabel(/Local presenter token/).fill(process.env.E2E_STUDIO_TOKEN || "");
+  await page.getByRole("button", { name: "Open fault demo (wrong link)" }).click();
+
+  await page.getByRole("button", { name: "Load teacher evidence view" }).click();
+  const panel = page.locator("#teacher-evidence-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText("Pending / not measured");
+  await expect(panel).toContainText("Manual work:");
+  await expect(panel).toContainText("Automated checks:");
+  await expect(panel).toContainText("No participant results yet");
+  await expect(panel).toContainText("₹50 / 1,000 = ₹0.05");
+  await expect(panel).toContainText("no existing DIKSHA or Sugamya partnerships");
+  await expect(page.getByRole("button", { name: "Export safe JSON" })).toBeEnabled();
 });

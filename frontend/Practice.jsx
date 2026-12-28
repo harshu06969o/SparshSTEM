@@ -134,6 +134,11 @@ export default function Practice({
   const [feedback, setFeedback] = useState(null);
   const [progress, setProgress] = useState(() => loadPracticeProgress());
   const [statusLine, setStatusLine] = useState("");
+  const [evalMode, setEvalMode] = useState(false);
+  const [evalOrder, setEvalOrder] = useState("PDF A → App B");
+  const [evalForm, setEvalForm] = useState("A");
+  const [evalRevealUnlocked, setEvalRevealUnlocked] = useState(false);
+  const [evalRecorded, setEvalRecorded] = useState({});
 
   useEffect(() => {
     setQuestionIndex(0);
@@ -175,6 +180,17 @@ export default function Practice({
       onAnnounce?.(copy.chooseFirstAlert);
       return;
     }
+    if (evalMode && !evalRevealUnlocked) {
+      // Keep evaluation answers strictly in session memory with hints & feedback locked.
+      setEvalRecorded((prev) => ({ ...prev, [currentItem.id]: selectedOptionId }));
+      const lockedMsg =
+        uiLang === "hi"
+          ? "मूल्यांकन मोड: उत्तर केवल सत्र मेमोरी में सहेजा गया। दोनों सत्र पूरे होने तक संकेत और उत्तर बंद हैं।"
+          : "Evaluation mode: answer held in session memory only. Hints and feedback stay locked until both conditions finish.";
+      setStatusLine(lockedMsg);
+      onAnnounce?.(lockedMsg);
+      return;
+    }
     const outcome = recordPracticeAttempt(progress, currentItem, selectedOptionId);
     setProgress(outcome.progress);
     savePracticeProgress(outcome.progress);
@@ -192,7 +208,7 @@ export default function Practice({
   }
 
   function handleRequestHint() {
-    if (!currentItem) {
+    if (!currentItem || (evalMode && !evalRevealUnlocked)) {
       return;
     }
     setHintShown(true);
@@ -264,6 +280,82 @@ export default function Practice({
       </div>
 
       <p className="hint">{copy.bankNote}</p>
+
+      <div className="detail-box eval-mode-box">
+        <label className="review-checkbox-row">
+          <input
+            type="checkbox"
+            checked={evalMode}
+            onChange={(e) => {
+              const next = e.target.checked;
+              setEvalMode(next);
+              setEvalRevealUnlocked(false);
+              setHintShown(false);
+              setFeedback(null);
+            }}
+          />
+          <span>
+            {uiLang === "hi"
+              ? "मूल्यांकन मोड (वैकल्पिक, स्थानीय केवल — सामान्य अभ्यास से अलग)"
+              : "Evaluation mode (optional, local-only — separate from normal practice)"}
+          </span>
+        </label>
+        {evalMode && (
+          <>
+            <p className="hint">
+              {uiLang === "hi"
+                ? "कोई प्रतिभागी परिणाम नहीं (No participant results yet)। दोनों स्थितियाँ पूरी होने तक संकेत और फ़ीडबैक बंद रहते हैं। कोई नाम या खाता सहेजा नहीं जाता।"
+                : "No participant results yet. Hints and feedback stay locked until both conditions are done. No names or accounts are stored."}
+            </p>
+            <div className="studio-meta-grid">
+              <label className="studio-label">
+                {uiLang === "hi" ? "रोटेशन क्रम" : "Rotation order"}
+                <select
+                  className="audio-speed-select studio-num-full"
+                  value={evalOrder}
+                  onChange={(e) => setEvalOrder(e.target.value)}
+                >
+                  <option>PDF A → App B</option>
+                  <option>App B → PDF A</option>
+                  <option>PDF B → App A</option>
+                  <option>App A → PDF B</option>
+                </select>
+              </label>
+              <label className="studio-label">
+                {uiLang === "hi" ? "समतुल्य फ़ॉर्म" : "Equivalent form"}
+                <select
+                  className="audio-speed-select studio-num-full"
+                  value={evalForm}
+                  onChange={(e) => setEvalForm(e.target.value)}
+                >
+                  <option value="A">Form A</option>
+                  <option value="B">Form B</option>
+                </select>
+              </label>
+            </div>
+            <div className="button-row">
+              <button
+                type="button"
+                className="btn btn-quiet"
+                disabled={evalRevealUnlocked}
+                onClick={() => setEvalRevealUnlocked(true)}
+              >
+                {evalRevealUnlocked
+                  ? uiLang === "hi"
+                    ? "✓ दोनों सत्र पूरे — फ़ीडबैक खुला"
+                    : "✓ Both conditions done — feedback unlocked"
+                  : uiLang === "hi"
+                  ? "दोनों सत्र पूरे — उत्तर दिखाएँ"
+                  : "Both conditions done — reveal feedback"}
+              </button>
+              <span className="hint">
+                {uiLang === "hi" ? "दर्ज उत्तर (सत्र मेमोरी)" : "Recorded in session"}:{" "}
+                {Object.keys(evalRecorded).length}
+              </span>
+            </div>
+          </>
+        )}
+      </div>
 
       <div className="detail-box">
         <h3 className="math-sub-heading">{copy.overviewHeading}</h3>
@@ -363,7 +455,12 @@ export default function Practice({
               <button type="submit" className="btn btn-primary">
                 {copy.checkBtn}
               </button>
-              <button type="button" className="btn btn-secondary" onClick={handleRequestHint}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={evalMode && !evalRevealUnlocked}
+                onClick={handleRequestHint}
+              >
                 {copy.hintBtn}
               </button>
               <button type="button" className="btn btn-secondary" onClick={handleReplayConcept}>

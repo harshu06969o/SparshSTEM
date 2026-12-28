@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai import (
@@ -38,7 +38,15 @@ from ai import (
     normalize_context_text,
 )
 from checks import check_practice_items
-from models import HealthResponse, LessonPack, PackSummary, PracticeItem, PublishedVersionInfo
+from models import (
+    HealthResponse,
+    LessonPack,
+    OfflineManifestAsset,
+    OfflinePackManifest,
+    PackSummary,
+    PracticeItem,
+    PublishedVersionInfo,
+)
 from tutor import (
     DEFAULT_TUTOR_TIMEOUT_SECONDS,
     MAX_QUESTION_CHARS,
@@ -91,33 +99,46 @@ from store import (
     ReviewNotFoundError,
     RevisionConflictError,
     StoreError,
+    approve_chapter_item,
     build_draft_cache_key,
+    build_teacher_evidence_report,
     clone_published_pack_to_draft,
+    create_chapter_job,
     create_review_draft,
     delete_cached_drafts_for_document,
+    discover_chapter_candidates,
     find_audio_clip_by_dedup_key,
     get_cached_draft,
+    get_chapter_job,
     get_existing_audio_dedup_keys,
     get_published_asset_bytes,
     get_published_pack,
     get_review,
     get_staged_audio_bytes,
     list_audio_clips_for_draft,
+    list_chapter_jobs,
     list_published_pack_summaries,
     list_published_pack_versions,
     list_reviews,
+    process_next_chapter_item,
     prune_orphaned_draft_cache,
+    publish_chapter_pack,
     publish_review,
     put_cached_draft,
+    record_chapter_page_examined,
+    retry_chapter_item,
     revert_published_pack_latest,
     review_staged_audio_clip,
     save_review_revision,
     seed_fault_demo_draft,
     stage_audio_clip,
+    update_chapter_ledger,
+    upsert_chapter_region,
 )
 
 # Resolve relative to this module so starting uvicorn from another folder still works.
 SAMPLE_PACK_PATH = Path(__file__).resolve().parent / "sample.json"
+DEFAULT_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 MIN_STUDIO_TOKEN_LENGTH = 24
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "testclient"})
 
@@ -248,6 +269,58 @@ class TutorRequest(BaseModel):
     version: int = Field(ge=1)
 
 
+class ChapterJobCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    docId: str = Field(min_length=1, max_length=64)
+    titleHi: str = Field(min_length=1, max_length=160)
+    titleEn: str = Field(min_length=1, max_length=160)
+    totalPages: int = Field(ge=1, le=200)
+    educatorExpectedElements: int = Field(default=0, ge=0, le=200)
+
+
+class ChapterDiscoverRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pageNumber: int = Field(ge=1, le=200)
+    extractedText: str = Field(default="", max_length=10_000)
+
+
+class ChapterRegionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    regionId: str | None = Field(default=None, max_length=64)
+    pageNumber: int = Field(ge=1, le=200)
+    kind: str = Field(min_length=1, max_length=24)
+    titleHi: str = Field(min_length=1, max_length=160)
+    box: list[float] = Field(min_length=4, max_length=4)
+    readingOrder: int = Field(ge=1, le=200)
+    extractedHint: str = Field(default="", max_length=400)
+    payload: dict | None = None
+
+
+class ChapterApproveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    payload: dict
+
+
+class ChapterLedgerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    educatorExpectedElements: int = Field(ge=0, le=200)
+    reviewMinutes: float = Field(ge=0, le=10_000)
+    missingNotes: list[str] = Field(default_factory=list, max_length=50)
+
+
+class ChapterPublishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    overviewHi: str = Field(min_length=1, max_length=1200)
+    approvalConfirmed: bool = False
+    actorRole: str = "teacher_reviewer"
+
+
 def load_lesson_packs(fixture_paths: list[Path]) -> dict[str, LessonPack]:
     """Load and strictly validate each JSON fixture file, keyed by pack ID."""
     packs: dict[str, LessonPack] = {}
@@ -259,6 +332,11 @@ def load_lesson_packs(fixture_paths: list[Path]) -> dict[str, LessonPack]:
             raise ValueError(f"Duplicate lesson pack ID '{pack.id}' in '{path.name}'.")
         packs[pack.id] = pack
     return packs
+
+
+def _serialize_pack_bytes(pack: LessonPack) -> bytes:
+    """Serialize canonically so manifest SHA-256 and /versions/{v} bytes always match identically."""
+    return pack.model_dump_json().encode("utf-8")
 
 
 def summarize_pack(pack: LessonPack) -> PackSummary:
@@ -612,6 +690,28 @@ def _build_studio_router(
         except StoreError as exc:
             raise _map_store_error(exc) from exc
 
+    @router.get("/reviews/{draft_id}/evidence", dependencies=[Depends(require_studio_bearer)])
+    def get_review_evidence(
+        draft_id: str,
+        ocrInr: float | None = None,
+        generationInr: float | None = None,
+        speechInr: float | None = None,
+        computeInr: float | None = None,
+        reuseCount: int | None = None,
+    ) -> dict:
+        try:
+            return build_teacher_evidence_report(
+                draft_id=draft_id,
+                ocr_inr=ocrInr,
+                generation_inr=generationInr,
+                speech_inr=speechInr,
+                compute_inr=computeInr,
+                reuse_count=reuseCount,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
     @router.put("/reviews/{draft_id}", dependencies=[Depends(require_studio_bearer)])
     def put_review_revision(draft_id: str, body: SaveReviewRevisionRequest) -> dict:
         try:
@@ -667,6 +767,118 @@ def _build_studio_router(
             )
         except StoreError as exc:
             raise _map_store_error(exc) from exc
+
+    @router.get("/chapters", dependencies=[Depends(require_studio_bearer)])
+    def get_chapters() -> list[dict]:
+        return list_chapter_jobs(db_path=db_path)
+
+    @router.post("/chapters", dependencies=[Depends(require_studio_bearer)])
+    def post_create_chapter(body: ChapterJobCreateRequest) -> dict:
+        return create_chapter_job(
+            doc_id=body.docId,
+            title_hi=body.titleHi,
+            title_en=body.titleEn,
+            total_pages=body.totalPages,
+            educator_expected_elements=body.educatorExpectedElements,
+            db_path=db_path,
+        )
+
+    @router.get("/chapters/{job_id}", dependencies=[Depends(require_studio_bearer)])
+    def get_chapter_detail(job_id: str) -> dict:
+        try:
+            return get_chapter_job(job_id, db_path=db_path)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @router.post("/chapters/{job_id}/discover", dependencies=[Depends(require_studio_bearer)])
+    def post_chapter_discover(job_id: str, body: ChapterDiscoverRequest) -> dict:
+        try:
+            job = record_chapter_page_examined(job_id, body.pageNumber, db_path=db_path)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        candidates = discover_chapter_candidates(body.extractedText, body.pageNumber)
+        return {"candidates": candidates, "job": job}
+
+    @router.post("/chapters/{job_id}/regions", dependencies=[Depends(require_studio_bearer)])
+    def post_chapter_region(job_id: str, body: ChapterRegionRequest) -> dict:
+        try:
+            return upsert_chapter_region(
+                job_id=job_id,
+                page_number=body.pageNumber,
+                kind=body.kind,
+                title_hi=body.titleHi,
+                box=body.box,
+                reading_order=body.readingOrder,
+                extracted_hint=body.extractedHint,
+                region_id=body.regionId,
+                payload=body.payload,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/chapters/{job_id}/process-next", dependencies=[Depends(require_studio_bearer)])
+    async def post_chapter_process_next(job_id: str) -> dict:
+        # Enforce at most one heavy sequential job at a time via the shared inference semaphore.
+        async with inference_semaphore:
+            try:
+                return await asyncio.to_thread(
+                    process_next_chapter_item, job_id=job_id, db_path=db_path
+                )
+            except StoreError as exc:
+                raise _map_store_error(exc) from exc
+
+    @router.post(
+        "/chapters/{job_id}/regions/{region_id}/retry",
+        dependencies=[Depends(require_studio_bearer)],
+    )
+    def post_chapter_retry(job_id: str, region_id: str) -> dict:
+        try:
+            return retry_chapter_item(job_id, region_id, db_path=db_path)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @router.post(
+        "/chapters/{job_id}/regions/{region_id}/approve",
+        dependencies=[Depends(require_studio_bearer)],
+    )
+    def post_chapter_approve(job_id: str, region_id: str, body: ChapterApproveRequest) -> dict:
+        try:
+            return approve_chapter_item(job_id, region_id, body.payload, db_path=db_path)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.put("/chapters/{job_id}/ledger", dependencies=[Depends(require_studio_bearer)])
+    def put_chapter_ledger(job_id: str, body: ChapterLedgerRequest) -> dict:
+        try:
+            return update_chapter_ledger(
+                job_id=job_id,
+                educator_expected_elements=body.educatorExpectedElements,
+                review_minutes=body.reviewMinutes,
+                missing_notes=body.missingNotes,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+    @router.post("/chapters/{job_id}/publish", dependencies=[Depends(require_studio_bearer)])
+    def post_chapter_publish(job_id: str, body: ChapterPublishRequest) -> dict:
+        try:
+            return publish_chapter_pack(
+                job_id=job_id,
+                overview_hi=body.overviewHi,
+                approval_confirmed=body.approvalConfirmed,
+                actor_role=body.actorRole,
+                db_path=db_path,
+            )
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post(
         "/reviews/{draft_id}/practice/draft",
@@ -968,6 +1180,7 @@ def create_app(
     tts_synthesizer: Callable[..., dict] | None = None,
     practice_generator: Callable[..., PracticeDraftRecord] | None = None,
     tutor_synthesizer: Callable[..., TutorModelOutput] | None = None,
+    dist_dir: Path | None = None,
 ) -> FastAPI:
     paths = [SAMPLE_PACK_PATH] if fixture_paths is None else fixture_paths
     # Fail fast during startup if a fixture has bad boxes, broken links, or bad traversal.
@@ -1028,20 +1241,24 @@ def create_app(
         except StoreError as exc:
             raise _map_store_error(exc) from exc
 
-    @application.get("/api/packs/{pack_id}/versions/{version}", response_model=LessonPack)
-    def get_pack_version(pack_id: str, version: int) -> LessonPack:
+    @application.get("/api/packs/{pack_id}/versions/{version}")
+    def get_pack_version(pack_id: str, version: int) -> Response:
         pack = packs.get(pack_id)
         if pack is not None:
             if version == 1:
-                return pack.model_copy(update={"isOriginalDemo": True})
+                return Response(
+                    content=_serialize_pack_bytes(pack.model_copy(update={"isOriginalDemo": True})),
+                    media_type="application/json",
+                )
             raise HTTPException(
                 status_code=404,
                 detail=f"Version {version} not found for lesson pack '{pack_id}'.",
             )
         try:
-            return get_published_pack(pack_id, version=version, db_path=target_db)
+            resolved = get_published_pack(pack_id, version=version, db_path=target_db)
         except StoreError as exc:
             raise _map_store_error(exc) from exc
+        return Response(content=_serialize_pack_bytes(resolved), media_type="application/json")
 
     @application.get("/api/packs/{pack_id}/versions/{version}/assets/{asset_id}")
     def get_pack_asset(pack_id: str, version: int, asset_id: str) -> Response:
@@ -1062,6 +1279,81 @@ def create_app(
                 "X-Content-Type-Options": "nosniff",
                 "Cache-Control": "public, max-age=31536000, immutable",
             },
+        )
+
+    @application.get(
+        "/api/packs/{pack_id}/versions/{version}/manifest",
+        response_model=OfflinePackManifest,
+    )
+    def get_pack_manifest(pack_id: str, version: int) -> OfflinePackManifest:
+        demo_pack = packs.get(pack_id)
+        if demo_pack is not None:
+            if version != 1:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Version {version} not found for lesson pack '{pack_id}'.",
+                )
+            public_pack = demo_pack.model_copy(update={"isOriginalDemo": True})
+            pack_bytes = _serialize_pack_bytes(public_pack)
+            return OfflinePackManifest(
+                packId=public_pack.id,
+                version=1,
+                versionTag=public_pack.version,
+                schemaVersion=public_pack.schemaVersion,
+                provenance=public_pack.provenance,
+                packPath=f"/api/packs/{public_pack.id}/versions/1",
+                packByteLength=len(pack_bytes),
+                packSha256=hashlib.sha256(pack_bytes).hexdigest(),
+                hasFullAudio=False,
+                missingEssentialClipIds=["overview"],
+                assets=[],
+                totalBytes=len(pack_bytes),
+            )
+        try:
+            public_pack = get_published_pack(pack_id, version=version, db_path=target_db)
+        except StoreError as exc:
+            raise _map_store_error(exc) from exc
+
+        pack_bytes = _serialize_pack_bytes(public_pack)
+        manifest_assets: list[OfflineManifestAsset] = []
+        total_bytes = len(pack_bytes)
+        for asset in public_pack.assets or []:
+            asset_id = asset.path.rsplit("/", 1)[-1]
+            data, media_type = get_published_asset_bytes(
+                pack_id=pack_id,
+                version=version,
+                asset_id=asset_id,
+                runtime_dir=target_runtime,
+                db_path=target_db,
+            )
+            total_bytes += len(data)
+            manifest_assets.append(
+                OfflineManifestAsset(
+                    id=asset.id,
+                    kind=asset.kind,
+                    path=asset.path,
+                    mediaType=asset.mediaType or media_type,
+                    byteLength=len(data),
+                    sha256=hashlib.sha256(data).hexdigest(),
+                    clipId=asset.clipId,
+                )
+            )
+        cov = public_pack.audioCoverage or {}
+        missing_clips = list(cov.get("missingEssentialClipIds") or [])
+        has_full = bool(cov.get("completeOfflineNarration")) and not missing_clips
+        return OfflinePackManifest(
+            packId=public_pack.id,
+            version=version,
+            versionTag=public_pack.version,
+            schemaVersion=public_pack.schemaVersion,
+            provenance=public_pack.provenance,
+            packPath=f"/api/packs/{pack_id}/versions/{version}",
+            packByteLength=len(pack_bytes),
+            packSha256=hashlib.sha256(pack_bytes).hexdigest(),
+            hasFullAudio=has_full,
+            missingEssentialClipIds=missing_clips,
+            assets=manifest_assets,
+            totalBytes=total_bytes,
         )
 
     @application.post("/api/tutor", response_model=TutorResponse)
@@ -1148,6 +1440,38 @@ def create_app(
                 active_practice_gen,
             )
         )
+
+    # Serve built frontend/dist AFTER all /api routes so API paths never get SPA fallback.
+    active_dist = (DEFAULT_DIST_DIR if dist_dir is None else dist_dir).resolve()
+    if active_dist.is_dir() and (active_dist / "index.html").is_file():
+        @application.api_route(
+            "/{requested_path:path}",
+            methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            include_in_schema=False,
+        )
+        def serve_built_frontend(requested_path: str, request: Request) -> FileResponse:
+            clean = requested_path.lstrip("/")
+            if clean == "api" or clean.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found.")
+            if request.method not in ("GET", "HEAD"):
+                raise HTTPException(status_code=405, detail="Method not allowed.")
+            if not clean:
+                return FileResponse(active_dist / "index.html", media_type="text/html")
+
+            candidate = (active_dist / clean).resolve()
+            if active_dist not in candidate.parents or not candidate.is_file():
+                # Only allow SPA HTML fallback for navigation-like paths without file extensions.
+                if "." in Path(clean).name:
+                    raise HTTPException(status_code=404, detail="Asset not found.")
+                return FileResponse(active_dist / "index.html", media_type="text/html")
+
+            headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+            if clean == "sw.js":
+                headers["Cache-Control"] = "no-cache"
+                return FileResponse(candidate, media_type="application/javascript", headers=headers)
+            if clean == "manifest.webmanifest":
+                return FileResponse(candidate, media_type="application/manifest+json", headers=headers)
+            return FileResponse(candidate, headers=headers)
 
     return application
 

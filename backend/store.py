@@ -191,6 +191,39 @@ def init_db(db_path: Path = DB_PATH) -> None:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS chapter_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    doc_id TEXT NOT NULL,
+                    title_hi TEXT NOT NULL,
+                    title_en TEXT NOT NULL,
+                    total_pages INTEGER NOT NULL,
+                    pages_examined_json TEXT NOT NULL,
+                    educator_expected_elements INTEGER NOT NULL DEFAULT 0,
+                    review_minutes REAL NOT NULL DEFAULT 0,
+                    missing_notes_json TEXT NOT NULL,
+                    published_pack_id TEXT,
+                    latest_version INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS chapter_queue_items (
+                    region_id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES chapter_jobs(job_id) ON DELETE CASCADE,
+                    page_number INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    title_hi TEXT NOT NULL,
+                    box_json TEXT NOT NULL,
+                    reading_order INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    error_detail TEXT,
+                    content_hash TEXT NOT NULL,
+                    reused_from_region_id TEXT,
+                    extracted_hint TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -2052,3 +2085,957 @@ def clone_published_pack_to_draft(
         summary=f"Cloned immutable pack {pack_id} v{actual_ver} into new draft for audio/review updates.",
         db_path=db_path,
     )
+
+
+# ---------------------------------------------------------------------------
+# Chapter Index, Resumable Sequential Queue, and Honest Coverage Ledger
+# (reuses the single SQLite DB and published_packs/published_versions tables)
+# ---------------------------------------------------------------------------
+
+ALLOWED_REGION_KINDS = frozenset({"circuit", "graph", "equation", "summary", "practice"})
+PARTIAL_SCOPE_HI = "अध्याय 11 से चयनित गतिविधियाँ"
+PARTIAL_SCOPE_EN = "Selected activities from Chapter 11"
+COMPLETE_SCOPE_HI = "अध्याय 11 — पूर्ण जाँची गई सूची"
+COMPLETE_SCOPE_EN = "Chapter 11 — complete checked inventory"
+
+
+def _compute_region_content_hash(
+    page_number: int,
+    kind: str,
+    box: list[float],
+    extracted_hint: str,
+) -> str:
+    canonical = json.dumps(
+        {
+            "page": int(page_number),
+            "kind": kind,
+            "box": [round(float(v), 4) for v in box],
+            "hint": (extracted_hint or "").strip(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def discover_chapter_candidates(text: str, page_number: int) -> list[dict[str, Any]]:
+    """Heuristic discovery of candidate circuits, graphs, and equations from extracted page text."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    candidates: list[dict[str, Any]] = []
+    seen_kinds: set[str] = set()
+
+    for idx, line in enumerate(lines):
+        low = line.lower()
+        kind: str | None = None
+        if any(tok in line for tok in ("एमीटर", "बल्ब", "कुंजी", "विद्युत सेल", "परिपथ")) or any(
+            tok in low for tok in ("ammeter", "bulb", "circuit", "switch")
+        ):
+            kind = "circuit"
+        elif any(tok in line for tok in ("ग्राफ", "आरेख", "सारणी", "तालिका")) or any(
+            tok in low for tok in ("v-i", "v–i", "graph", "table")
+        ):
+            kind = "graph"
+        elif any(tok in line for tok in ("सूत्र", "समीकरण", "Ω")) or any(
+            tok in low for tok in ("v =", "i =", "q / t", "p =", "r =")
+        ):
+            kind = "equation"
+
+        if kind is not None and kind not in seen_kinds:
+            seen_kinds.add(kind)
+            # Default candidate box placed cleanly on the page; teacher must confirm/adjust box.
+            y_pos = round(min(0.75, 0.1 + len(candidates) * 0.25), 2)
+            candidates.append(
+                {
+                    "pageNumber": int(page_number),
+                    "kind": kind,
+                    "titleHi": line[:80],
+                    "box": [0.1, y_pos, 0.8, 0.2],
+                    "extractedHint": line[:240],
+                    "lineIndex": idx + 1,
+                    "requiresTeacherConfirmation": True,
+                }
+            )
+    return candidates
+
+
+def compute_chapter_coverage_ledger(
+    job_row: sqlite3.Row,
+    items: list[dict[str, Any]],
+    package_bytes: int = 0,
+) -> dict[str, Any]:
+    total_pages = int(job_row["total_pages"])
+    pages_examined_list = json.loads(job_row["pages_examined_json"])
+    pages_examined = len(set(pages_examined_list))
+    candidates_count = len(items)
+    educator_expected = int(job_row["educator_expected_elements"])
+    review_minutes = float(job_row["review_minutes"])
+    educator_missing = json.loads(job_row["missing_notes_json"])
+
+    published_objects = sum(1 for item in items if item["status"] == "reviewed")
+    item_gaps = [
+        f"p{item['pageNumber']}:{item['regionId']} ({item['status']})"
+        for item in items
+        if item["status"] in ("failed", "unsupported", "queued", "processing", "ready_for_review")
+    ]
+    missing_or_unsupported = list(dict.fromkeys([*educator_missing, *item_gaps]))
+
+    # Never mark a complete chapter unless educator-defined expected inventory is satisfied.
+    is_complete = (
+        educator_expected > 0
+        and published_objects >= educator_expected
+        and total_pages > 0
+        and pages_examined >= total_pages
+        and len(missing_or_unsupported) == 0
+    )
+    return {
+        "totalPagesInFile": total_pages,
+        "pagesExamined": pages_examined,
+        "candidatesIdentified": candidates_count,
+        "educatorExpectedElements": educator_expected,
+        "publishedObjects": published_objects,
+        "missingOrUnsupported": missing_or_unsupported,
+        "reviewMinutes": review_minutes,
+        "packageBytes": int(package_bytes),
+        "isCompleteChapter": is_complete,
+        "scopeLabelHi": COMPLETE_SCOPE_HI if is_complete else PARTIAL_SCOPE_HI,
+        "scopeLabelEn": COMPLETE_SCOPE_EN if is_complete else PARTIAL_SCOPE_EN,
+    }
+
+
+def _serialize_chapter_item(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "regionId": row["region_id"],
+        "jobId": row["job_id"],
+        "pageNumber": int(row["page_number"]),
+        "kind": row["kind"],
+        "titleHi": row["title_hi"],
+        "box": json.loads(row["box_json"]),
+        "readingOrder": int(row["reading_order"]),
+        "status": row["status"],
+        "errorDetail": row["error_detail"],
+        "contentHash": row["content_hash"],
+        "reusedFromRegionId": row["reused_from_region_id"],
+        "extractedHint": row["extracted_hint"],
+        "payload": json.loads(row["payload_json"]) if row["payload_json"] else None,
+        "updatedAt": row["updated_at"],
+    }
+
+
+def _serialize_chapter_job(conn: sqlite3.Connection, job_row: sqlite3.Row) -> dict[str, Any]:
+    item_rows = conn.execute(
+        """
+        SELECT * FROM chapter_queue_items
+        WHERE job_id = ?
+        ORDER BY reading_order ASC, page_number ASC, region_id ASC
+        """,
+        (job_row["job_id"],),
+    ).fetchall()
+    items = [_serialize_chapter_item(r) for r in item_rows]
+    pkg_bytes = 0
+    if job_row["published_pack_id"] and job_row["latest_version"]:
+        ver_row = conn.execute(
+            "SELECT pack_json FROM published_versions WHERE pack_id = ? AND version = ?",
+            (job_row["published_pack_id"], int(job_row["latest_version"])),
+        ).fetchone()
+        if ver_row:
+            pkg_bytes = len(ver_row["pack_json"].encode("utf-8"))
+    ledger = compute_chapter_coverage_ledger(job_row, items, package_bytes=pkg_bytes)
+    return {
+        "jobId": job_row["job_id"],
+        "docId": job_row["doc_id"],
+        "titleHi": job_row["title_hi"],
+        "titleEn": job_row["title_en"],
+        "totalPages": int(job_row["total_pages"]),
+        "pagesExaminedList": json.loads(job_row["pages_examined_json"]),
+        "educatorExpectedElements": int(job_row["educator_expected_elements"]),
+        "reviewMinutes": float(job_row["review_minutes"]),
+        "missingNotes": json.loads(job_row["missing_notes_json"]),
+        "publishedPackId": job_row["published_pack_id"],
+        "latestVersion": job_row["latest_version"],
+        "createdAt": job_row["created_at"],
+        "updatedAt": job_row["updated_at"],
+        "items": items,
+        "coverage": ledger,
+    }
+
+
+def create_chapter_job(
+    doc_id: str,
+    title_hi: str,
+    title_en: str,
+    total_pages: int,
+    educator_expected_elements: int = 0,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    init_db(db_path)
+    job_id = f"chap_{secrets.token_hex(6)}"
+    now = _utc_now_iso()
+    with closing(_connect(db_path)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO chapter_jobs (
+                    job_id, doc_id, title_hi, title_en, total_pages,
+                    pages_examined_json, educator_expected_elements, review_minutes,
+                    missing_notes_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '[]', ?, 0, '[]', ?, ?)
+                """,
+                (
+                    job_id,
+                    doc_id,
+                    title_hi.strip(),
+                    title_en.strip(),
+                    max(0, int(total_pages)),
+                    max(0, int(educator_expected_elements)),
+                    now,
+                    now,
+                ),
+            )
+        row = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        assert row is not None
+        return _serialize_chapter_job(conn, row)
+
+
+def list_chapter_jobs(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        rows = conn.execute("SELECT * FROM chapter_jobs ORDER BY updated_at DESC").fetchall()
+        return [_serialize_chapter_job(conn, row) for row in rows]
+
+
+def get_chapter_job(job_id: str, db_path: Path = DB_PATH) -> dict[str, Any]:
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise ReviewNotFoundError(f"Chapter job '{job_id}' not found.")
+        return _serialize_chapter_job(conn, row)
+
+
+def record_chapter_page_examined(
+    job_id: str,
+    page_number: int,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    init_db(db_path)
+    now = _utc_now_iso()
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        row = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise ReviewNotFoundError(f"Chapter job '{job_id}' not found.")
+        pages = sorted(set(json.loads(row["pages_examined_json"]) + [int(page_number)]))
+        conn.execute(
+            "UPDATE chapter_jobs SET pages_examined_json = ?, updated_at = ? WHERE job_id = ?",
+            (json.dumps(pages), now, job_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        assert updated is not None
+        return _serialize_chapter_job(conn, updated)
+
+
+def upsert_chapter_region(
+    job_id: str,
+    page_number: int,
+    kind: str,
+    title_hi: str,
+    box: list[float],
+    reading_order: int,
+    extracted_hint: str = "",
+    region_id: str | None = None,
+    payload: dict[str, Any] | None = None,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    if kind not in ALLOWED_REGION_KINDS:
+        raise ValueError(f"Unsupported region kind '{kind}'.")
+    init_db(db_path)
+    now = _utc_now_iso()
+    rid = region_id.strip() if region_id and is_stable_id(region_id.strip()) else f"reg_{secrets.token_hex(5)}"
+    content_hash = _compute_region_content_hash(page_number, kind, box, extracted_hint)
+
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        job_row = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if job_row is None:
+            raise ReviewNotFoundError(f"Chapter job '{job_id}' not found.")
+        pages = sorted(set(json.loads(job_row["pages_examined_json"]) + [int(page_number)]))
+        conn.execute(
+            "UPDATE chapter_jobs SET pages_examined_json = ?, updated_at = ? WHERE job_id = ?",
+            (json.dumps(pages), now, job_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO chapter_queue_items (
+                region_id, job_id, page_number, kind, title_hi, box_json,
+                reading_order, status, error_detail, content_hash,
+                reused_from_region_id, extracted_hint, payload_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, NULL, ?, ?, ?)
+            ON CONFLICT(region_id) DO UPDATE SET
+                page_number = excluded.page_number,
+                kind = excluded.kind,
+                title_hi = excluded.title_hi,
+                box_json = excluded.box_json,
+                reading_order = excluded.reading_order,
+                content_hash = excluded.content_hash,
+                extracted_hint = excluded.extracted_hint,
+                payload_json = COALESCE(excluded.payload_json, chapter_queue_items.payload_json),
+                status = 'queued',
+                error_detail = NULL,
+                updated_at = excluded.updated_at
+            """,
+            (
+                rid,
+                job_id,
+                int(page_number),
+                kind,
+                title_hi.strip(),
+                json.dumps([round(float(v), 4) for v in box]),
+                max(1, int(reading_order)),
+                content_hash,
+                extracted_hint.strip()[:400],
+                json.dumps(payload, ensure_ascii=False) if payload is not None else None,
+                now,
+            ),
+        )
+        conn.commit()
+        updated_job = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        assert updated_job is not None
+        return _serialize_chapter_job(conn, updated_job)
+
+
+def update_chapter_ledger(
+    job_id: str,
+    educator_expected_elements: int,
+    review_minutes: float,
+    missing_notes: list[str],
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    init_db(db_path)
+    now = _utc_now_iso()
+    cleaned_notes = [str(n).strip() for n in missing_notes if str(n).strip()][:50]
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        row = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise ReviewNotFoundError(f"Chapter job '{job_id}' not found.")
+        conn.execute(
+            """
+            UPDATE chapter_jobs
+            SET educator_expected_elements = ?, review_minutes = ?, missing_notes_json = ?, updated_at = ?
+            WHERE job_id = ?
+            """,
+            (max(0, int(educator_expected_elements)), max(0.0, float(review_minutes)), json.dumps(cleaned_notes, ensure_ascii=False), now, job_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        assert updated is not None
+        return _serialize_chapter_job(conn, updated)
+
+
+def process_next_chapter_item(
+    job_id: str,
+    processor_fn: Any = None,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Sequentially process exactly ONE queued item; reuse unchanged reviewed items; isolate errors."""
+    init_db(db_path)
+    now = _utc_now_iso()
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        job_row = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if job_row is None:
+            raise ReviewNotFoundError(f"Chapter job '{job_id}' not found.")
+
+        next_row = conn.execute(
+            """
+            SELECT * FROM chapter_queue_items
+            WHERE job_id = ? AND status = 'queued'
+            ORDER BY reading_order ASC, page_number ASC, region_id ASC
+            LIMIT 1
+            """,
+            (job_id,),
+        ).fetchone()
+        if next_row is None:
+            conn.commit()
+            return {"processed": None, "job": _serialize_chapter_job(conn, job_row)}
+
+        # Reuse an unchanged previously reviewed item matching the same content hash.
+        reusable = conn.execute(
+            """
+            SELECT region_id, payload_json FROM chapter_queue_items
+            WHERE content_hash = ? AND status = 'reviewed' AND payload_json IS NOT NULL
+              AND region_id != ?
+            LIMIT 1
+            """,
+            (next_row["content_hash"], next_row["region_id"]),
+        ).fetchone()
+        if reusable is not None:
+            conn.execute(
+                """
+                UPDATE chapter_queue_items
+                SET status = 'reviewed', reused_from_region_id = ?, payload_json = ?,
+                    error_detail = NULL, updated_at = ?
+                WHERE region_id = ?
+                """,
+                (reusable["region_id"], reusable["payload_json"], now, next_row["region_id"]),
+            )
+            conn.execute("UPDATE chapter_jobs SET updated_at = ? WHERE job_id = ?", (now, job_id))
+            conn.commit()
+            done_row = conn.execute("SELECT * FROM chapter_queue_items WHERE region_id = ?", (next_row["region_id"],)).fetchone()
+            return {
+                "processed": _serialize_chapter_item(done_row),
+                "reused": True,
+                "job": _serialize_chapter_job(conn, job_row),
+            }
+
+        item_dict = _serialize_chapter_item(next_row)
+        conn.execute(
+            "UPDATE chapter_queue_items SET status = 'processing', updated_at = ? WHERE region_id = ?",
+            (now, next_row["region_id"]),
+        )
+        conn.commit()
+
+    # Run outside transaction so failure on one page/region never corrupts sibling state.
+    try:
+        if processor_fn is not None:
+            result_payload = processor_fn(item_dict)
+            next_status = "ready_for_review"
+            error_detail = None
+        elif item_dict["payload"] is not None:
+            result_payload = item_dict["payload"]
+            next_status = "ready_for_review"
+            error_detail = None
+        else:
+            result_payload = None
+            next_status = "ready_for_review"
+            error_detail = None
+    except Exception as exc:
+        result_payload = item_dict["payload"]
+        next_status = "failed"
+        error_detail = str(exc)[:300]
+
+    done_now = _utc_now_iso()
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(
+            """
+            UPDATE chapter_queue_items
+            SET status = ?, error_detail = ?, payload_json = ?, updated_at = ?
+            WHERE region_id = ?
+            """,
+            (
+                next_status,
+                error_detail,
+                json.dumps(result_payload, ensure_ascii=False) if result_payload is not None else None,
+                done_now,
+                item_dict["regionId"],
+            ),
+        )
+        conn.execute("UPDATE chapter_jobs SET updated_at = ? WHERE job_id = ?", (done_now, job_id))
+        conn.commit()
+        updated_item = conn.execute("SELECT * FROM chapter_queue_items WHERE region_id = ?", (item_dict["regionId"],)).fetchone()
+        updated_job = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        assert updated_item is not None and updated_job is not None
+        return {
+            "processed": _serialize_chapter_item(updated_item),
+            "reused": False,
+            "job": _serialize_chapter_job(conn, updated_job),
+        }
+
+
+def retry_chapter_item(job_id: str, region_id: str, db_path: Path = DB_PATH) -> dict[str, Any]:
+    init_db(db_path)
+    now = _utc_now_iso()
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        row = conn.execute(
+            "SELECT * FROM chapter_queue_items WHERE job_id = ? AND region_id = ?",
+            (job_id, region_id),
+        ).fetchone()
+        if row is None:
+            raise ReviewNotFoundError(f"Region '{region_id}' not found in chapter job '{job_id}'.")
+        conn.execute(
+            "UPDATE chapter_queue_items SET status = 'queued', error_detail = NULL, updated_at = ? WHERE region_id = ?",
+            (now, region_id),
+        )
+        conn.execute("UPDATE chapter_jobs SET updated_at = ? WHERE job_id = ?", (now, job_id))
+        conn.commit()
+        updated_job = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        assert updated_job is not None
+        return _serialize_chapter_job(conn, updated_job)
+
+
+def approve_chapter_item(
+    job_id: str,
+    region_id: str,
+    payload: dict[str, Any],
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Validate and save human-approved payload for a circuit, graph, or equation region."""
+    from models import Diagram, EquationSection, GraphSection
+
+    init_db(db_path)
+    now = _utc_now_iso()
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        row = conn.execute(
+            "SELECT * FROM chapter_queue_items WHERE job_id = ? AND region_id = ?",
+            (job_id, region_id),
+        ).fetchone()
+        if row is None:
+            raise ReviewNotFoundError(f"Region '{region_id}' not found in chapter job '{job_id}'.")
+        kind = row["kind"]
+        # Use separate strict schemas for circuit, graph, and formula items before approval.
+        if kind == "circuit":
+            validated = Diagram.model_validate(payload).model_dump()
+        elif kind == "graph":
+            validated = GraphSection.model_validate(payload).model_dump()
+        elif kind == "equation":
+            validated = EquationSection.model_validate(payload).model_dump()
+        else:
+            validated = payload
+        conn.execute(
+            """
+            UPDATE chapter_queue_items
+            SET status = 'reviewed', payload_json = ?, error_detail = NULL, updated_at = ?
+            WHERE region_id = ?
+            """,
+            (json.dumps(validated, ensure_ascii=False), now, region_id),
+        )
+        conn.execute("UPDATE chapter_jobs SET updated_at = ? WHERE job_id = ?", (now, job_id))
+        conn.commit()
+        updated_job = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        assert updated_job is not None
+        return _serialize_chapter_job(conn, updated_job)
+
+
+def publish_chapter_pack(
+    job_id: str,
+    overview_hi: str,
+    approval_confirmed: bool,
+    actor_role: str = "teacher_reviewer",
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Assemble reviewed chapter items into one immutable versioned pack in published_packs."""
+    if not approval_confirmed:
+        raise PublishBlockedError(
+            "Human approval confirmation is required before releasing a chapter pack.",
+            validation={"issues": [], "blockingCount": 1, "canPublish": False},
+        )
+    init_db(db_path)
+    now = _utc_now_iso()
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        job_row = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if job_row is None:
+            raise ReviewNotFoundError(f"Chapter job '{job_id}' not found.")
+        item_rows = conn.execute(
+            """
+            SELECT * FROM chapter_queue_items
+            WHERE job_id = ? AND status = 'reviewed' AND payload_json IS NOT NULL
+            ORDER BY reading_order ASC, page_number ASC, region_id ASC
+            """,
+            (job_id,),
+        ).fetchall()
+        all_rows = conn.execute(
+            "SELECT * FROM chapter_queue_items WHERE job_id = ?", (job_id,)
+        ).fetchall()
+        all_items = [_serialize_chapter_item(r) for r in all_rows]
+        reviewed_items = [_serialize_chapter_item(r) for r in item_rows]
+
+        circuit_item = next((it for it in reviewed_items if it["kind"] == "circuit"), None)
+        if circuit_item is None:
+            raise PublishBlockedError(
+                "At least one reviewed circuit diagram region is required to assemble the chapter pack.",
+                validation={"issues": [], "blockingCount": 1, "canPublish": False},
+            )
+        graph_item = next((it for it in reviewed_items if it["kind"] == "graph"), None)
+        equation_item = next((it for it in reviewed_items if it["kind"] == "equation"), None)
+
+        sections: list[dict[str, Any]] = []
+        order_num = 1
+        sections.append(
+            {
+                "id": "sec_overview",
+                "kind": "overview",
+                "titleHi": "अध्याय परिचय",
+                "titleEn": "Chapter overview",
+                "order": order_num,
+                "itemId": "overview",
+                "sourcePage": None,
+                "cropBox": None,
+                "summaryHi": overview_hi.strip()[:240],
+            }
+        )
+        for it in reviewed_items:
+            order_num += 1
+            sec_kind = "diagram" if it["kind"] == "circuit" else it["kind"]
+            if sec_kind not in ("diagram", "graph", "equation", "practice", "summary"):
+                sec_kind = "summary"
+            target_id = (
+                it["payload"].get("id", it["regionId"])
+                if sec_kind == "diagram" and isinstance(it["payload"], dict)
+                else sec_kind
+            )
+            sections.append(
+                {
+                    "id": f"sec_{it['regionId']}",
+                    "kind": sec_kind,
+                    "titleHi": it["titleHi"],
+                    "titleEn": it["titleHi"],
+                    "order": order_num,
+                    "itemId": target_id,
+                    "sourcePage": it["pageNumber"],
+                    "cropBox": tuple(it["box"]),
+                    "summaryHi": it["extractedHint"] or None,
+                }
+            )
+
+        pack_id = job_row["published_pack_id"] or f"pack_{secrets.token_hex(8)}"
+        next_version = int(job_row["latest_version"] or 0) + 1
+        version_tag = f"{next_version}.0.0"
+
+        # Compute preliminary ledger then finalize exact serialized byte length.
+        ledger = compute_chapter_coverage_ledger(job_row, all_items, package_bytes=0)
+        raw_pack = {
+            "id": pack_id,
+            "schemaVersion": "1.0",
+            "version": version_tag,
+            "titleHi": job_row["title_hi"],
+            "titleEn": job_row["title_en"],
+            "source": f"Teacher-reviewed chapter assembly ({ledger['scopeLabelEn']}; raw PDF pages kept private).",
+            "provenance": "reviewed_pack",
+            "overviewHi": overview_hi.strip(),
+            "chapter": job_row["title_hi"],
+            "sourcePage": circuit_item["pageNumber"],
+            "reviewStatus": "human_reviewed",
+            "isOriginalDemo": False,
+            "diagram": circuit_item["payload"],
+            "graph": graph_item["payload"] if graph_item else None,
+            "equation": equation_item["payload"] if equation_item else None,
+            "practice": None,
+            "evidence": None,
+            "assets": None,
+            "sections": sections,
+            "coverage": ledger,
+        }
+        pack_model = LessonPack.model_validate(raw_pack)
+        raw_pack["coverage"]["packageBytes"] = len(pack_model.model_dump_json().encode("utf-8"))
+        pack_model = LessonPack.model_validate(raw_pack)
+        raw_pack["coverage"]["packageBytes"] = len(pack_model.model_dump_json().encode("utf-8"))
+        pack_model = LessonPack.model_validate(raw_pack)
+        pack_json = pack_model.model_dump_json()
+
+        existing_pack = conn.execute(
+            "SELECT pack_id FROM published_packs WHERE pack_id = ?", (pack_id,)
+        ).fetchone()
+        if existing_pack is None:
+            draft_anchor = f"chapter_{job_id}"
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO review_drafts (
+                    draft_id, provenance, status, revision, source_json, content_json,
+                    approval_json, audio_valid, questions_valid, created_at, updated_at
+                ) VALUES (?, 'reviewed_pack', 'published', 1, '{}', '{}', ?, 0, 0, ?, ?)
+                """,
+                (draft_anchor, json.dumps({"actorRole": _normalize_role(actor_role), "timestamp": now}), now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO published_packs (pack_id, draft_id, latest_version, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (pack_id, draft_anchor, next_version, now, now),
+            )
+        else:
+            conn.execute(
+                "UPDATE published_packs SET latest_version = ?, updated_at = ? WHERE pack_id = ?",
+                (next_version, now, pack_id),
+            )
+
+        conn.execute(
+            """
+            INSERT INTO published_versions (pack_id, version, schema_version, created_at, pack_json, asset_manifest_json)
+            VALUES (?, ?, '1.0', ?, ?, '[]')
+            """,
+            (pack_id, next_version, now, pack_json),
+        )
+        conn.execute(
+            """
+            UPDATE chapter_jobs
+            SET published_pack_id = ?, latest_version = ?, updated_at = ?
+            WHERE job_id = ?
+            """,
+            (pack_id, next_version, now, job_id),
+        )
+        conn.commit()
+        updated_job = conn.execute("SELECT * FROM chapter_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        assert updated_job is not None
+        return {
+            "packId": pack_id,
+            "version": next_version,
+            "versionTag": version_tag,
+            "coverage": raw_pack["coverage"],
+            "job": _serialize_chapter_job(conn, updated_job),
+        }
+
+
+def compute_optional_cost_summary(
+    ocr_inr: float | None = None,
+    generation_inr: float | None = None,
+    speech_inr: float | None = None,
+    compute_inr: float | None = None,
+    reuse_count: int | None = None,
+    metered_speech_chars: int | None = None,
+) -> dict[str, Any]:
+    """Summarize metered spend and reuse without inventing defaults for unknown costs."""
+    def _clean_cost(val: float | None) -> float | None:
+        if val is None:
+            return None
+        fval = float(val)
+        return round(fval, 4) if fval >= 0 else None
+
+    c_ocr = _clean_cost(ocr_inr)
+    c_gen = _clean_cost(generation_inr)
+    c_speech = _clean_cost(speech_inr)
+    c_compute = _clean_cost(compute_inr)
+    known_parts = [c for c in (c_ocr, c_gen, c_speech, c_compute) if c is not None]
+    known_total = round(sum(known_parts), 4) if known_parts else None
+    all_known = all(c is not None for c in (c_ocr, c_gen, c_speech, c_compute))
+    valid_reuse = int(reuse_count) if reuse_count is not None and int(reuse_count) > 0 else None
+    per_reuse_known_only = (
+        round(known_total / valid_reuse, 4)
+        if known_total is not None and valid_reuse is not None
+        else None
+    )
+
+    return {
+        "ocrInr": c_ocr,
+        "generationInr": c_gen,
+        "speechInr": c_speech,
+        "computeInr": c_compute,
+        "meteredSpeechCharsInDb": metered_speech_chars,
+        "allCategoriesKnown": all_known,
+        "knownMeteredSubtotalInr": known_total,
+        "unknownCategories": [
+            name
+            for name, val in (
+                ("ocrInr", c_ocr),
+                ("generationInr", c_gen),
+                ("speechInr", c_speech),
+                ("computeInr", c_compute),
+            )
+            if val is None
+        ],
+        "reuseCount": valid_reuse,
+        "knownCostPerReuseInr": per_reuse_known_only,
+        "illustrationOnly": {
+            "isGuarantee": False,
+            "exampleTotalInr": 50.0,
+            "exampleLearners": 1000,
+            "examplePerLearnerInr": round(50.0 / 1000, 4),
+            "note": (
+                "Illustration only (NOT a price quote or paise guarantee): "
+                "₹50 / 1,000 = ₹0.05 for one chapter per learner. "
+                "Human review, hosting, distribution, and tutoring costs are separate."
+            ),
+        },
+    }
+
+
+def build_teacher_evidence_report(
+    draft_id: str,
+    ocr_inr: float | None = None,
+    generation_inr: float | None = None,
+    speech_inr: float | None = None,
+    compute_inr: float | None = None,
+    reuse_count: int | None = None,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    """Build an anonymous, secret-free, teacher-only evidence snapshot from recorded fields only."""
+    if not is_stable_id(draft_id):
+        raise ReviewNotFoundError("Invalid draft ID.")
+    init_db(db_path)
+
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT * FROM review_drafts WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+        if row is None:
+            raise ReviewNotFoundError(f"Review draft '{draft_id}' not found.")
+
+        history_rows = conn.execute(
+            """
+            SELECT revision, action, actor_role, timestamp, summary
+            FROM review_history
+            WHERE draft_id = ?
+            ORDER BY revision ASC, history_id ASC
+            """,
+            (draft_id,),
+        ).fetchall()
+
+        clip_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_clips,
+                SUM(CASE WHEN review_status = 'approved' AND permitted = 1 THEN 1 ELSE 0 END) AS approved_clips,
+                COALESCE(SUM(paid_chars), 0) AS paid_chars
+            FROM audio_clips
+            WHERE draft_id = ?
+            """,
+            (draft_id,),
+        ).fetchone()
+
+        pub_row = conn.execute(
+            "SELECT pack_id, latest_version FROM published_packs WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+
+        published_output: dict[str, Any] | None = None
+        pack_bytes: int | None = None
+        published_coverage: dict[str, Any] | None = None
+        if pub_row is not None:
+            pack_id = pub_row["pack_id"]
+            latest_ver = int(pub_row["latest_version"])
+            ver_row = conn.execute(
+                "SELECT pack_json, asset_manifest_json FROM published_versions WHERE pack_id = ? AND version = ?",
+                (pack_id, latest_ver),
+            ).fetchone()
+            if ver_row is not None:
+                raw_json = ver_row["pack_json"]
+                pack_bytes = len(raw_json.encode("utf-8"))
+                parsed_pack = json.loads(raw_json)
+                manifest = json.loads(ver_row["asset_manifest_json"])
+                published_coverage = parsed_pack.get("coverage")
+                published_output = {
+                    "packId": pack_id,
+                    "version": latest_ver,
+                    "versionTag": parsed_pack.get("version"),
+                    "provenance": parsed_pack.get("provenance"),
+                    "partCount": len(parsed_pack.get("diagram", {}).get("parts", [])),
+                    "linkCount": len(parsed_pack.get("diagram", {}).get("links", [])),
+                    "publishedAssetCount": len(manifest),
+                    "packBytes": pack_bytes,
+                }
+
+    # Redact sourceDocId, cropImageBase64, storage paths, tokens, and unauthorised clip data.
+    source = json.loads(row["source_json"])
+    content = json.loads(row["content_json"])
+    approval = json.loads(row["approval_json"]) if row["approval_json"] else None
+    validation = check_review_content(
+        content, allowed_evidence_refs=source.get("allowedEvidenceRefs")
+    )
+
+    parts = content.get("parts") or []
+    connections = content.get("connections") or []
+    unresolved = content.get("unresolvedItems") or []
+
+    # Never substitute 0 for unrecorded telemetry; leave unknown/unmeasured metrics as None.
+    raw_inf_sec = source.get("elapsedSeconds")
+    inference_seconds = (
+        round(float(raw_inf_sec), 3)
+        if isinstance(raw_inf_sec, (int, float)) and not isinstance(raw_inf_sec, bool)
+        else None
+    )
+    raw_prep_sec = source.get("preparationSeconds")
+    preparation_seconds = (
+        round(float(raw_prep_sec), 3)
+        if isinstance(raw_prep_sec, (int, float)) and not isinstance(raw_prep_sec, bool)
+        else None
+    )
+    raw_rev_min = source.get("reviewMinutes")
+    review_minutes = (
+        round(float(raw_rev_min), 2)
+        if isinstance(raw_rev_min, (int, float)) and not isinstance(raw_rev_min, bool)
+        else None
+    )
+
+    paid_chars_recorded = int(clip_row["paid_chars"]) if clip_row else None
+    cost_summary = compute_optional_cost_summary(
+        ocr_inr=ocr_inr,
+        generation_inr=generation_inr,
+        speech_inr=speech_inr,
+        compute_inr=compute_inr,
+        reuse_count=reuse_count,
+        metered_speech_chars=paid_chars_recorded,
+    )
+
+    return {
+        "schema": "teacher_evidence_export_v1",
+        "exportAudience": "teacher_only",
+        "anonymized": True,
+        "draftId": draft_id,
+        "inputRegion": {
+            "sourcePage": source.get("sourcePage"),
+            "figureRef": source.get("figureRef"),
+            "edition": source.get("edition"),
+            "cropBox": source.get("cropBox"),
+        },
+        "modelAndOrigin": {
+            "modelTag": source.get("modelTag"),
+            "operationOrigin": row["provenance"],
+            "cacheHit": source.get("cacheHit"),
+        },
+        "extractedSummary": {
+            "partCount": len(parts),
+            "edgeCount": len(connections),
+            "parts": [{"id": p.get("id"), "kind": p.get("kind"), "nameHi": p.get("nameHi")} for p in parts],
+            "edges": [{"id": c.get("id"), "fromId": c.get("fromId"), "toId": c.get("toId")} for c in connections],
+            "unresolvedFlags": list(unresolved),
+        },
+        "measuredTelemetry": {
+            "preparationSeconds": preparation_seconds,
+            "inferenceSeconds": inference_seconds,
+            "reviewMinutes": review_minutes,
+            "packBytes": pack_bytes,
+            "deviceStartupMs": None,
+            "successfulOfflineTasks": None,
+            "missingNote": "Null values mean pending or not measured — never defaulted to zero.",
+        },
+        "manualWork": {
+            "reviewEditCount": len(history_rows),
+            "edits": [
+                {
+                    "revision": int(h["revision"]),
+                    "action": h["action"],
+                    "actorRole": h["actor_role"],
+                    "timestamp": h["timestamp"],
+                    "summary": h["summary"],
+                }
+                for h in history_rows
+            ],
+            "humanApprovalRecorded": bool(approval),
+            "approvedClipCount": int(clip_row["approved_clips"] or 0) if clip_row else 0,
+            "reviewMinutes": review_minutes,
+        },
+        "automatedChecks": {
+            "blockingIssueCount": validation["blockingCount"],
+            "warningIssueCount": validation["warningCount"],
+            "canPublishByRules": validation["canPublish"],
+            "simpleLoopSimulationEligible": validation["simpleLoop"]["simulationEligible"],
+            "note": "Automated rule checks never prove visual truth against the source PDF.",
+        },
+        "learnerOutcomes": {
+            "summaryLabel": "No participant results yet",
+            "completePairCount": 0,
+            "deviceStartupMs": None,
+            "successfulOfflineTasks": None,
+        },
+        "publishedOutput": published_output,
+        "coverageAndOmissions": published_coverage or {
+            "status": "unpublished_draft",
+            "omissions": list(unresolved),
+        },
+        "costSummary": cost_summary,
+        "reuseAndPartnerships": {
+            "crossSchoolReuseNote": (
+                "An immutable approved pack can be shared across schools using the same chapter "
+                "edition without re-running generation; additional languages require fresh human "
+                "translation review, audio recording rights, and accessibility QA."
+            ),
+            "externalPartnerships": "None claimed (no existing DIKSHA or Sugamya partnerships).",
+        },
+    }

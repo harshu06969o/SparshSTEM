@@ -760,18 +760,19 @@ export default function Circuit({
                       : "picker-btn"
                   }
                   aria-current={isSelected ? "step" : undefined}
-                  aria-label={`${index + 1}. ${displayName} — ${statusText}`}
                   onClick={() => onSelectPartId(part.id)}
                 >
                   <span className="picker-index" aria-hidden="true">
                     {shapeGlyph}
                   </span>
+                  <span className="sr-only">{index + 1}. </span>
                   <span
                     className="picker-name"
                     lang={uiLang === "hi" ? "hi" : "en"}
                   >
                     {displayName}
                   </span>
+                  <span className="sr-only"> — </span>
                   <span
                     className={
                       isSelected

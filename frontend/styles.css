@@ -1648,6 +1648,43 @@ body {
   margin: 0.35rem 0 0;
 }
 
+.offline-card,
+.update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.update-banner {
+  border: 2px solid var(--teal);
+  background: var(--amber-soft);
+}
+
+.coverage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.5rem;
+}
+
+.coverage-stat {
+  padding: 0.5rem 0.625rem;
+  border: 1.5px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.coverage-stat strong {
+  display: block;
+  font-size: 1.05rem;
+  color: var(--navy);
+}
+
+.section-jump-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
 /* Double-ring focus indicator stays visible on warm white, white, and teal surfaces. */
 .btn:focus-visible,
 .lang-btn:focus-visible,

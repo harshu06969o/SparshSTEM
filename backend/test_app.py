@@ -2361,3 +2361,623 @@ def test_grounded_tutor_retrieval_citations_injection_version_and_rate_limit(
     )
     assert limited.status_code == 429
     reset_tutor_rate_limits()
+
+
+def test_offline_manifest_sha256_and_dist_serving_without_api_fallback(tmp_path: Path) -> None:
+    import hashlib
+
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<!doctype html><html><body>SparshSTEM Shell</body></html>", encoding="utf-8")
+    (dist / "sw.js").write_text("// test service worker", encoding="utf-8")
+    (dist / "manifest.webmanifest").write_text('{"name":"SparshSTEM"}', encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    app_inst = create_app(
+        runtime_dir=tmp_path / "rt",
+        db_path=tmp_path / "rt" / "t.db",
+        dist_dir=dist,
+    )
+    client = TestClient(app_inst)
+
+    # Manifest byte length and SHA-256 must match /versions/1 identically.
+    manifest_resp = client.get("/api/packs/vidyut-demo-simple-circuit/versions/1/manifest")
+    assert manifest_resp.status_code == 200
+    manifest = manifest_resp.json()
+    pack_resp = client.get("/api/packs/vidyut-demo-simple-circuit/versions/1")
+    assert pack_resp.status_code == 200
+    assert manifest["packByteLength"] == len(pack_resp.content)
+    assert manifest["packSha256"] == hashlib.sha256(pack_resp.content).hexdigest()
+    assert manifest["hasFullAudio"] is False
+    assert "overview" in manifest["missingEssentialClipIds"]
+
+    # Unknown version returns 404.
+    assert client.get("/api/packs/vidyut-demo-simple-circuit/versions/9/manifest").status_code == 404
+
+    # Built frontend static assets served safely.
+    root = client.get("/")
+    assert root.status_code == 200 and "SparshSTEM Shell" in root.text
+    sw = client.get("/sw.js")
+    assert sw.status_code == 200 and sw.headers.get("cache-control") == "no-cache"
+    mf = client.get("/manifest.webmanifest")
+    assert mf.status_code == 200 and "application/manifest+json" in mf.headers["content-type"]
+    asset = client.get("/assets/app.js")
+    assert asset.status_code == 200
+
+    # /api errors NEVER fall back to index.html, and traversal stays blocked.
+    missing_api = client.get("/api/nonexistent")
+    assert missing_api.status_code == 404
+    assert "SparshSTEM Shell" not in missing_api.text
+    missing_studio = client.get("/api/studio/documents")
+    assert missing_studio.status_code == 404
+    assert "SparshSTEM Shell" not in missing_studio.text
+    assert client.get("/assets/missing.js").status_code == 404
+
+
+def test_chapter_index_queue_restart_reuse_coverage_and_offline_compat(tmp_path: Path) -> None:
+    from store import (
+        PublishBlockedError,
+        approve_chapter_item,
+        create_chapter_job,
+        discover_chapter_candidates,
+        get_chapter_job,
+        process_next_chapter_item,
+        publish_chapter_pack,
+        retry_chapter_item,
+        update_chapter_ledger,
+        upsert_chapter_region,
+    )
+
+    # Confirm v1 sample.json remains fully compatible without sections or coverage fields.
+    v1_sample = LessonPack.model_validate(_read_sample_dict())
+    assert v1_sample.sections is None
+    assert v1_sample.coverage is None
+
+    db_file = tmp_path / "chapter.db"
+    job = create_chapter_job(
+        doc_id="local_ch11_doc",
+        title_hi="अध्याय 11: विद्युत (चयनित गतिविधियाँ)",
+        title_en="Chapter 11: Vidyut (Selected activities)",
+        total_pages=4,
+        educator_expected_elements=4,
+        db_path=db_file,
+    )
+    job_id = job["jobId"]
+
+    # Heuristic discovery spots circuit, graph, and equation candidates from extracted text.
+    cands_p1 = discover_chapter_candidates("चित्र 11.1 सरल विद्युत परिपथ और एमीटर", 1)
+    cands_p2 = discover_chapter_candidates("V–I ग्राफ तालिका\nसूत्र V = I × R", 2)
+    assert any(c["kind"] == "circuit" for c in cands_p1)
+    assert any(c["kind"] == "graph" for c in cands_p2)
+    assert any(c["kind"] == "equation" for c in cands_p2)
+
+    # Queue circuit (p1), graph (p2), equation (p2), and a failing region (p3).
+    upsert_chapter_region(job_id, 1, "circuit", "सरल परिपथ", [0.1, 0.1, 0.8, 0.3], 1, "एमीटर", region_id="reg_c1", db_path=db_file)
+    upsert_chapter_region(job_id, 2, "graph", "V–I आरेख", [0.1, 0.2, 0.7, 0.3], 2, "V–I ग्राफ", region_id="reg_g1", db_path=db_file)
+    upsert_chapter_region(job_id, 2, "equation", "ओम का नियम", [0.1, 0.6, 0.7, 0.2], 3, "V = I × R", region_id="reg_e1", db_path=db_file)
+    upsert_chapter_region(job_id, 3, "graph", "टूटा हुआ चित्र", [0.2, 0.2, 0.4, 0.2], 4, "corrupt", region_id="reg_fail", db_path=db_file)
+
+    # Process first 3 sequentially; simulate failure on reg_fail only.
+    for _ in range(3):
+        process_next_chapter_item(job_id, db_path=db_file)
+    failed_res = process_next_chapter_item(
+        job_id,
+        processor_fn=lambda _it: (_ for _ in ()).throw(RuntimeError("Blurry crop on page 3")),
+        db_path=db_file,
+    )
+    assert failed_res["processed"]["status"] == "failed"
+    assert "Blurry crop" in failed_res["processed"]["errorDetail"]
+
+    # Simulate restart by reading fresh state from SQLite; retry & resume reg_fail cleanly.
+    reloaded = get_chapter_job(job_id, db_path=db_file)
+    statuses = {it["regionId"]: it["status"] for it in reloaded["items"]}
+    assert statuses["reg_c1"] == "ready_for_review"
+    assert statuses["reg_fail"] == "failed"
+    retry_chapter_item(job_id, "reg_fail", db_path=db_file)
+    resumed = process_next_chapter_item(job_id, db_path=db_file)
+    assert resumed["processed"]["regionId"] == "reg_fail"
+    assert resumed["processed"]["status"] == "ready_for_review"
+
+    # Approve circuit (p1), graph (p2), and equation (p2) using separate strict schemas.
+    sample_dict = _read_sample_dict()
+    approve_chapter_item(job_id, "reg_c1", sample_dict["diagram"], db_path=db_file)
+    approve_chapter_item(
+        job_id,
+        "reg_g1",
+        {
+            "titleHi": "5 Ω V–I आरेख",
+            "xLabelHi": "धारा (I)",
+            "yLabelHi": "विभवांतर (V)",
+            "xUnitEn": "A",
+            "yUnitEn": "V",
+            "points": [[0, 0], [0.2, 1], [0.4, 2], [0.6, 3]],
+            "slopeDirection": "increasing",
+            "isQualitative": False,
+            "provenance": "reviewed_pack",
+            "summaryHi": "धारा बढ़ने के साथ विभवांतर बढ़ता है।",
+        },
+        db_path=db_file,
+    )
+    approve_chapter_item(
+        job_id,
+        "reg_e1",
+        {
+            "titleHi": "ओम का नियम (V = I × R)",
+            "mathml": "<math><mi>V</mi><mo>=</mo><mi>I</mi><mo>×</mo><mi>R</mi></math>",
+            "spokenHi": "वी बराबर आई गुणा आर।",
+            "provenance": "reviewed_pack",
+        },
+        db_path=db_file,
+    )
+
+    # Identical region hash reuses previously reviewed payload instead of reprocessing.
+    upsert_chapter_region(job_id, 1, "circuit", "सरल परिपथ", [0.1, 0.1, 0.8, 0.3], 5, "एमीटर", region_id="reg_c1_copy", db_path=db_file)
+    reused_res = process_next_chapter_item(job_id, db_path=db_file)
+    assert reused_res["reused"] is True
+    assert reused_res["processed"]["reusedFromRegionId"] == "reg_c1"
+
+    # Update educator-defined ledger denominator & review minutes (never model-only denominator).
+    update_chapter_ledger(job_id, educator_expected_elements=6, review_minutes=12.5, missing_notes=["Page 4 activity pending"], db_path=db_file)
+
+    # Publishing without explicit approval must fail loudly.
+    with pytest.raises(PublishBlockedError):
+        publish_chapter_pack(job_id, "अध्याय 11 चयनित गतिविधियाँ।", approval_confirmed=False, db_path=db_file)
+
+    published = publish_chapter_pack(job_id, "अध्याय 11 चयनित गतिविधियाँ।", approval_confirmed=True, db_path=db_file)
+    cov = published["coverage"]
+    assert cov["totalPagesInFile"] == 4
+    assert cov["pagesExamined"] == 3
+    assert cov["educatorExpectedElements"] == 6
+    assert cov["reviewMinutes"] == 12.5
+    assert cov["isCompleteChapter"] is False
+    assert cov["scopeLabelEn"] == "Selected activities from Chapter 11"
+    assert cov["scopeLabelHi"] == "अध्याय 11 से चयनित गतिविधियाँ"
+    assert cov["packageBytes"] > 0
+
+    # Verify via public API that distinct page/crop evidence survived and manifest SHA-256 works.
+    app_inst = create_app(runtime_dir=tmp_path / "rt", db_path=db_file)
+    client = TestClient(app_inst)
+    pack_id = published["packId"]
+    pub_pack = client.get(f"/api/packs/{pack_id}/versions/1").json()
+    assert pub_pack["coverage"]["packageBytes"] == len(client.get(f"/api/packs/{pack_id}/versions/1").content)
+    sec_pages = {s["kind"]: s["sourcePage"] for s in pub_pack["sections"]}
+    assert sec_pages["diagram"] == 1
+    assert sec_pages["graph"] == 2
+    assert sec_pages["equation"] == 2
+    manifest = client.get(f"/api/packs/{pack_id}/versions/1/manifest")
+    assert manifest.status_code == 200
+
+
+def test_security_boundaries_no_auth_bypass_no_private_leak_and_cleanup(tmp_path: Path) -> None:
+    from pdf import delete_document, save_validated_pdf
+    from tutor import reset_tutor_rate_limits
+
+    reset_tutor_rate_limits()
+    runtime = tmp_path / "rt"
+    db_file = runtime / "sec.db"
+    dist = tmp_path / "dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("<!doctype html><html><body>OK</body></html>", encoding="utf-8")
+
+    # 1) Studio disabled -> every authoring route returns 404 across methods, zero wildcard CORS.
+    public_app = create_app(runtime_dir=runtime, db_path=db_file, dist_dir=dist)
+    pub_client = TestClient(public_app)
+    for path in ("/api/health", "/api/packs", "/"):
+        resp = pub_client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers.get("access-control-allow-origin") != "*"
+    assert pub_client.post("/api/studio/documents").status_code == 404
+    assert pub_client.get("/api/studio/chapters").status_code == 404
+
+    # 2) Studio enabled -> missing Bearer token rejected on every chapter/review/audio/doc route.
+    token = "audit-strong-session-token-1234567890"
+    auth_app = create_app(
+        studio_enabled="1",
+        studio_token=token,
+        runtime_dir=runtime,
+        db_path=db_file,
+        dist_dir=dist,
+    )
+    auth_client = TestClient(auth_app)
+    for method, route in (
+        ("GET", "/api/studio/chapters"),
+        ("POST", "/api/studio/chapters"),
+        ("GET", "/api/studio/reviews"),
+        ("POST", "/api/studio/documents"),
+        ("POST", "/api/studio/drafts"),
+        ("POST", "/api/studio/audio/dry-run"),
+    ):
+        r = auth_client.request(method, route, json={})
+        assert r.status_code == 401, f"{method} {route} returned {r.status_code}"
+
+    # 3) Private raw PDF stays outside public tree & delete cleans up file + metadata.
+    minimal_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
+        b"2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n"
+        b"3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>endobj\n"
+        b"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n"
+        b"0000000058 00000 n \n0000000115 00000 n \n"
+        b"trailer<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n"
+    )
+    temp_pdf = tmp_path / "src.pdf"
+    temp_pdf.write_bytes(minimal_pdf)
+    meta = save_validated_pdf(temp_pdf, len(minimal_pdf), runtime_dir=runtime)
+    doc_id = meta["docId"]
+    assert (runtime / f"{doc_id}.pdf").is_file()
+    assert auth_client.get(f"/runtime/{doc_id}.pdf").status_code == 404
+    assert auth_client.get(f"/api/packs/vidyut-demo-simple-circuit/versions/1/assets/../{doc_id}.pdf").status_code == 404
+    assert delete_document(doc_id, runtime_dir=runtime) is True
+    assert not (runtime / f"{doc_id}.pdf").exists()
+    assert not (runtime / f"{doc_id}.meta.json").exists()
+
+    # 4) Tutor never persists learner question text into SQLite DB.
+    secret_marker = "UNIQUE_LEARNER_QUERY_TOKEN_98765"
+    auth_client.post(
+        "/api/tutor",
+        json={"question": f"मंगल ग्रह {secret_marker}?", "packId": "vidyut-demo-simple-circuit", "version": 1},
+    )
+    db_bytes = db_file.read_bytes() if db_file.exists() else b""
+    assert secret_marker.encode("utf-8") not in db_bytes
+    reset_tutor_rate_limits()
+
+
+def test_paired_evaluation_metrics_validation_and_model_accuracy() -> None:
+    from evaluate import (
+        EvaluationDataError,
+        evaluate_model_vs_educator_reference,
+        evaluate_paired_csv_text,
+    )
+
+    header = (
+        "participant_code,device_class,tool,order,form,"
+        "independent_correct_elements,required_elements_total,"
+        "quiz_correct,quiz_total,completed,assistance_given,seconds_total\n"
+    )
+
+    # Zero participants -> explicit honest message, zero fabricated scores.
+    empty_report = evaluate_paired_csv_text(header)
+    assert empty_report["status"] == "empty"
+    assert empty_report["summaryLabel"] == "No participant results yet"
+    assert empty_report["completePairCount"] == 0
+
+    # Synthetic test data ONLY (never real study results):
+    # - P01: 5/10 -> 7/10 = +20.0 pp gain (NOT 20% relative), completed both, faster in app by -30s.
+    # - P02: 8/10 -> 6/10 = -20.0 pp decline, failed app task (excluded from median time!), assistance=true,
+    #        incomparable denominators (8 vs 10) flagged explicitly.
+    # - P03: incomplete pair (baseline_pdf only), excluded from paired mean.
+    synthetic_csv = header + (
+        "P01,low_end_android,baseline_pdf,PDF A then app B,A,4,8,5,10,true,true,180\n"
+        "P01,low_end_android,app,PDF A then app B,B,8,8,7,10,true,false,150\n"
+        "P02,low_end_android,baseline_pdf,app B then PDF A,A,6,8,8,10,true,false,120\n"
+        "P02,low_end_android,app,app B then PDF A,B,9,10,6,10,false,true,240\n"
+        "P03,low_end_android,baseline_pdf,PDF B then app A,B,3,8,4,10,false,true,200\n"
+    )
+    rep = evaluate_paired_csv_text(synthetic_csv)
+    assert rep["completePairCount"] == 2
+    assert rep["incompleteParticipants"] == ["P03"]
+    assert rep["meanPairedQuizGainPp"] == 0.0  # (+20.0 + -20.0) / 2
+    assert rep["pairedRows"][0]["quizGainPp"] == 20.0  # 5/10 -> 7/10 = +20.0 percentage points
+    assert rep["pairedRows"][1]["quizGainPp"] == -20.0  # 8/10 -> 6/10 decline
+    # Only P01 completed BOTH conditions -> median time diff is strictly P01's -30s.
+    assert rep["comparableCompletedTimePairs"] == 1
+    assert rep["medianPairedTimeDiffSeconds"] == -30.0
+    assert rep["failedTasksBaseline"] == 1  # P03
+    assert rep["failedTasksApp"] == 1  # P02
+    assert rep["assistanceBaseline"] == 2  # P01, P03
+    assert rep["assistanceApp"] == 1  # P02
+    assert len(rep["incomparableDenominatorNotes"]) == 1
+    assert "P02" in rep["incomparableDenominatorNotes"][0]
+
+    # Reject impossible counts, duplicate pair, wrong tool name, and PII email code.
+    bad_quiz = header + "P09,phone,app,order,A,4,4,11,10,true,false,60\n"
+    with pytest.raises(EvaluationDataError, match="impossible quiz count"):
+        evaluate_paired_csv_text(bad_quiz)
+
+    bad_elem = header + "P09,phone,app,order,A,5,4,5,10,true,false,60\n"
+    with pytest.raises(EvaluationDataError, match="impossible element count"):
+        evaluate_paired_csv_text(bad_elem)
+
+    dup_pair = header + (
+        "P09,phone,app,order,A,4,4,5,10,true,false,60\n"
+        "P09,phone,app,order,B,4,4,6,10,true,false,65\n"
+    )
+    with pytest.raises(EvaluationDataError, match="duplicate entry"):
+        evaluate_paired_csv_text(dup_pair)
+
+    bad_tool = header + "P09,phone,first_session,order,A,4,4,5,10,true,false,60\n"
+    with pytest.raises(EvaluationDataError, match="never infer by row order"):
+        evaluate_paired_csv_text(bad_tool)
+
+    bad_pii = header + "student@school.org,phone,app,order,A,4,4,5,10,true,false,60\n"
+    with pytest.raises(EvaluationDataError, match="emails or names"):
+        evaluate_paired_csv_text(bad_pii)
+
+    # Separate model accuracy vs educator reference (before edits vs after edits).
+    ref_parts = ["cell_1", "key_1", "bulb_1", "ammeter_1"]
+    ref_edges = [("cell_1", "key_1"), ("key_1", "bulb_1"), ("bulb_1", "ammeter_1"), ("ammeter_1", "cell_1")]
+    before = evaluate_model_vs_educator_reference(
+        ref_parts,
+        ref_edges,
+        ["cell_1", "key_1", "bulb_1", "extra_wire"],
+        [("cell_1", "key_1"), ("cell_1", "bulb_1")],
+        stage_label="before_edits",
+    )
+    assert before["falseParts"] == ["extra_wire"]
+    assert before["missedParts"] == ["ammeter_1"]
+    assert before["falseRelationships"] == [["bulb_1", "cell_1"]]
+    assert len(before["missedRelationships"]) == 3
+    after = evaluate_model_vs_educator_reference(
+        ref_parts, ref_edges, ref_parts, ref_edges, stage_label="after_edits"
+    )
+    assert after["falseRelationships"] == []
+    assert after["missedRelationships"] == []
+
+
+def test_teacher_evidence_export_missing_telemetry_cost_and_redaction(tmp_path: Path) -> None:
+    token = "evidence-strong-session-token-1234567890"
+    headers = {"Authorization": f"Bearer {token}"}
+    app_inst = create_app(
+        studio_enabled="1",
+        studio_token=token,
+        runtime_dir=tmp_path / "rt",
+        db_path=tmp_path / "rt" / "ev.db",
+    )
+    client = TestClient(app_inst)
+
+    # 1) Unauthenticated access denied (401); disabled Studio returns 404.
+    assert client.get("/api/studio/reviews/fault_demo_bad_link/evidence").status_code == 401
+    off_client = TestClient(create_app(runtime_dir=tmp_path / "rt2", db_path=tmp_path / "rt2" / "e.db"))
+    assert off_client.get("/api/studio/reviews/fault_demo_bad_link/evidence").status_code == 404
+
+    # 2) Missing telemetry run (fault demo): unmeasured fields MUST remain None, never 0.
+    seeded = client.post("/api/studio/reviews/fault-demo", headers=headers).json()
+    ev_missing_resp = client.get(
+        f"/api/studio/reviews/{seeded['draftId']}/evidence",
+        headers=headers,
+    )
+    assert ev_missing_resp.status_code == 200
+    ev_missing = ev_missing_resp.json()
+    assert ev_missing["measuredTelemetry"]["preparationSeconds"] is None
+    assert ev_missing["measuredTelemetry"]["inferenceSeconds"] is None
+    assert ev_missing["measuredTelemetry"]["reviewMinutes"] is None
+    assert ev_missing["measuredTelemetry"]["packBytes"] is None
+    assert ev_missing["measuredTelemetry"]["deviceStartupMs"] is None
+    assert ev_missing["measuredTelemetry"]["successfulOfflineTasks"] is None
+    assert ev_missing["learnerOutcomes"]["summaryLabel"] == "No participant results yet"
+    assert ev_missing["costSummary"]["knownMeteredSubtotalInr"] is None
+    assert len(ev_missing["costSummary"]["unknownCategories"]) == 4
+    assert "₹50 / 1,000 = ₹0.05" in ev_missing["costSummary"]["illustrationOnly"]["note"]
+    assert ev_missing["costSummary"]["illustrationOnly"]["isGuarantee"] is False
+    assert "no existing DIKSHA or Sugamya partnerships" in ev_missing["reuseAndPartnerships"]["externalPartnerships"]
+
+    # 3) Real recorded review + publish run with secret/crop redaction verified.
+    fixed_content = copy.deepcopy(seeded["content"])
+    fixed_content["connections"][1]["fromId"] = "key_1"
+    fixed_content["connections"][1]["toId"] = "bulb_1"
+    fixed_content["unresolvedItems"] = []
+    saved = client.put(
+        f"/api/studio/reviews/{seeded['draftId']}",
+        headers=headers,
+        json={"expectedRevision": seeded["revision"], "actorRole": "teacher_reviewer", "content": fixed_content},
+    ).json()
+    client.post(
+        f"/api/studio/reviews/{seeded['draftId']}/publish",
+        headers=headers,
+        json={
+            "expectedRevision": saved["revision"],
+            "actorRole": "teacher_reviewer",
+            "checklist": {
+                "confirmedLabels": True,
+                "confirmedRelationships": True,
+                "confirmedWirePaths": True,
+                "confirmedExplanations": True,
+            },
+        },
+    )
+
+    ev_pub = client.get(
+        f"/api/studio/reviews/{seeded['draftId']}/evidence?speechInr=12.5&reuseCount=100",
+        headers=headers,
+    ).json()
+    assert ev_pub["publishedOutput"]["packBytes"] > 0
+    assert ev_pub["measuredTelemetry"]["packBytes"] == ev_pub["publishedOutput"]["packBytes"]
+    assert ev_pub["manualWork"]["reviewEditCount"] >= 2
+    assert ev_pub["manualWork"]["humanApprovalRecorded"] is True
+    assert ev_pub["costSummary"]["knownMeteredSubtotalInr"] == 12.5
+    assert ev_pub["costSummary"]["knownCostPerReuseInr"] == 0.125
+    assert "speechInr" not in ev_pub["costSummary"]["unknownCategories"]
+    assert "ocrInr" in ev_pub["costSummary"]["unknownCategories"]
+
+    # Export JSON must contain ZERO tokens, sourceDocId, cropImageBase64, storage paths, or PDFs.
+    dumped = json.dumps(ev_pub)
+    for forbidden in (token, "sourceDocId", "cropImageBase64", "storage_rel", ".pdf", "SARVAM_API_KEY"):
+        assert forbidden not in dumped
+
+
+def test_clean_release_hygiene_and_reproducible_demo_to_v2(tmp_path: Path) -> None:
+    import re
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1) Keep strictly two top-level source directories: backend/ and frontend/.
+    top_dirs = {
+        p.name
+        for p in repo_root.iterdir()
+        if p.is_dir() and not p.name.startswith(".")
+    }
+    assert top_dirs == {"backend", "frontend"}, f"Unexpected top-level dirs: {top_dirs}"
+
+    # 2) Ensure tracked Git index (when running inside a Git checkout) contains no secrets,
+    # DBs, PDFs, student CSVs, weights, or deps.
+    if (repo_root / ".git").exists():
+        ls_proc = subprocess.run(
+            ["git", "ls-files"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        forbidden_tracked_re = re.compile(
+            r"(\.env($|\.(?!example))|\.db$|\.sqlite|\.pdf$|\.csv$|\.gguf$|"
+            r"\.safetensors$|\.mp4$|\.mkv$|\.mov$|\.webm$|"
+            r"(^|/)node_modules/|(^|/)\.venv/|(^|/)backend/runtime/|(^|/)frontend/dist/)"
+        )
+        bad_tracked = [
+            line for line in ls_proc.stdout.splitlines() if forbidden_tracked_re.search(line)
+        ]
+        assert not bad_tracked, f"Forbidden files tracked in Git: {bad_tracked}"
+
+    # 3) Template .env.example must ship empty secret fields only.
+    env_example = (repo_root / "backend" / ".env.example").read_text(encoding="utf-8")
+    assert re.search(r"^STUDIO_TOKEN=\s*$", env_example, re.MULTILINE)
+    assert re.search(r"^SARVAM_API_KEY=\s*$", env_example, re.MULTILINE)
+
+    # 4) Fresh empty DB starts in sample-only mode with zero paid providers, Studio token, or Ollama.
+    rt_sample = tmp_path / "rt_sample"
+    sample_client = TestClient(
+        create_app(runtime_dir=rt_sample, db_path=rt_sample / "fresh.db")
+    )
+    assert sample_client.get("/api/health").json() == {"status": "ok", "packCount": 1}
+    packs = sample_client.get("/api/packs").json()
+    assert [p["id"] for p in packs] == ["vidyut-demo-simple-circuit"]
+    assert packs[0]["provenance"] == "original_demo"
+    assert sample_client.post("/api/studio/documents").status_code == 404
+
+    # 5) Fresh DB supports fault demo -> correction -> immutable v1 -> edit -> immutable v2.
+    token = "repro-regression-token-123456789012345"
+    headers = {"Authorization": f"Bearer {token}"}
+    rt_v = tmp_path / "rt_versions"
+    auth_client = TestClient(
+        create_app(
+            studio_enabled="1",
+            studio_token=token,
+            runtime_dir=rt_v,
+            db_path=rt_v / "fresh_v.db",
+        )
+    )
+    seeded = auth_client.post("/api/studio/reviews/fault-demo", headers=headers).json()
+    draft_id = seeded["draftId"]
+    fixed = copy.deepcopy(seeded["content"])
+    fixed["connections"][1]["fromId"] = "key_1"
+    fixed["connections"][1]["toId"] = "bulb_1"
+    fixed["unresolvedItems"] = []
+    s1 = auth_client.put(
+        f"/api/studio/reviews/{draft_id}",
+        headers=headers,
+        json={"expectedRevision": seeded["revision"], "actorRole": "teacher_reviewer", "content": fixed},
+    ).json()
+    checklist = {
+        "confirmedLabels": True,
+        "confirmedRelationships": True,
+        "confirmedWirePaths": True,
+        "confirmedExplanations": True,
+    }
+    p1 = auth_client.post(
+        f"/api/studio/reviews/{draft_id}/publish",
+        headers=headers,
+        json={"expectedRevision": s1["revision"], "actorRole": "teacher_reviewer", "checklist": checklist},
+    ).json()
+    pack_id = p1["publication"]["packId"]
+    assert p1["publication"]["latestVersion"] == 1
+
+    v2_content = copy.deepcopy(fixed)
+    v2_content["parts"][0]["nameHi"] = "विद्युत सेल (v2)"
+    rev_after_p1 = p1.get("revision", p1.get("draft", {}).get("revision", s1["revision"]))
+    s2 = auth_client.put(
+        f"/api/studio/reviews/{draft_id}",
+        headers=headers,
+        json={"expectedRevision": rev_after_p1, "actorRole": "teacher_reviewer", "content": v2_content},
+    ).json()
+    p2 = auth_client.post(
+        f"/api/studio/reviews/{draft_id}/publish",
+        headers=headers,
+        json={"expectedRevision": s2["revision"], "actorRole": "teacher_reviewer", "checklist": checklist},
+    ).json()
+    assert p2["publication"]["latestVersion"] == 2
+    v1_pack = auth_client.get(f"/api/packs/{pack_id}/versions/1").json()
+    v2_pack = auth_client.get(f"/api/packs/{pack_id}/versions/2").json()
+    assert v1_pack["diagram"]["parts"][0]["nameHi"] != v2_pack["diagram"]["parts"][0]["nameHi"]
+    assert "v2" in v2_pack["diagram"]["parts"][0]["nameHi"]
+    assert token not in json.dumps(v2_pack)
+
+
+def test_final_release_audit_invariants(tmp_path: Path) -> None:
+    import ast
+    import re
+
+    repo_root = Path(__file__).resolve().parent.parent
+    backend_dir = repo_root / "backend"
+    frontend_dir = repo_root / "frontend"
+
+    # 1) Every backend/frontend source module starts with a purpose docstring or comment.
+    for py_file in sorted(backend_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        assert ast.get_docstring(tree), f"Missing module docstring in {py_file.name}"
+    for fe_file in sorted(
+        list(frontend_dir.glob("*.js"))
+        + list(frontend_dir.glob("*.jsx"))
+        + list(frontend_dir.glob("*.css"))
+    ):
+        first_line = fe_file.read_text(encoding="utf-8").splitlines()[0].strip()
+        assert first_line.startswith(("//", "/*")), (
+            f"Missing one-line purpose comment in {fe_file.name}"
+        )
+
+    # 2) Zero forbidden stack packages, Gemini API, or unsafe DOM sinks in runtime sources.
+    forbidden_stack_re = re.compile(
+        r"(langchain|chromadb|pinecone|faiss|qdrant|redux|zustand|recoil|"
+        r"@mui|tailwindcss|bootstrap|generativelanguage|google\.generativeai|google-genai)",
+        re.IGNORECASE,
+    )
+    for manifest in (backend_dir / "requirements.txt", frontend_dir / "package.json"):
+        text = manifest.read_text(encoding="utf-8")
+        assert not forbidden_stack_re.search(text), f"Forbidden dependency in {manifest.name}"
+
+    unsafe_fe_re = re.compile(
+        r"(dangerouslySetInnerHTML|\.innerHTML\s*=|\.outerHTML\s*=|document\.write\(|"
+        r"\beval\(|new\s+Function\(|import\.meta\.env\.VITE_)"
+    )
+    for fe_file in sorted(
+        list(frontend_dir.glob("*.js")) + list(frontend_dir.glob("*.jsx"))
+    ):
+        if fe_file.name.endswith(".test.js") or fe_file.name == "e2e.spec.js":
+            continue
+        code_lines = [
+            line
+            for line in fe_file.read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("//")
+        ]
+        code = "\n".join(code_lines)
+        assert not unsafe_fe_re.search(code), f"Unsafe sink or VITE_ ref in {fe_file.name}"
+
+    # 3) Zero CORSMiddleware / wildcard origins in backend/main.py.
+    main_src = (backend_dir / "main.py").read_text(encoding="utf-8")
+    assert "CORSMiddleware" not in main_src
+    assert 'allow_origins=["*"]' not in main_src
+
+    # 4) Every single /api/studio/* operation in OpenAPI requires Bearer auth when enabled.
+    # (FastAPI 0.168 wraps routers with max_body_size inside _IncludedRouter, so inspect openapi().)
+    token = "final-audit-bearer-token-12345678901234"
+    audit_app = create_app(
+        studio_enabled="1",
+        studio_token=token,
+        runtime_dir=tmp_path / "rt",
+        db_path=tmp_path / "rt" / "audit.db",
+    )
+    client = TestClient(audit_app)
+    studio_ops = [
+        (method.upper(), route_path)
+        for route_path, methods_map in audit_app.openapi()["paths"].items()
+        if route_path.startswith("/api/studio/")
+        for method in methods_map
+        if method.lower() not in {"head", "options"}
+    ]
+    assert len(studio_ops) == 33, f"Expected 33 Studio operations, got {len(studio_ops)}"
+    for method, route_path in studio_ops:
+        concrete_path = re.sub(r"\{[^}]+\}", "audit_probe", route_path)
+        resp = client.request(method, concrete_path)
+        assert resp.status_code == 401, (
+            f"Studio op {method} {route_path} returned {resp.status_code} without auth"
+        )

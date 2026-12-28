@@ -167,16 +167,24 @@ export default function Tutor({ pack, activeVersion, uiLang = "hi", onAnnounce }
   return (
     <section className="card tutor-card" aria-labelledby="tutor-heading">
       <div className="chapter-top-row">
-        <h2 id="tutor-heading" className="section-title">
-          {copy.heading}
-        </h2>
+        <div className="module-header-stack">
+          <p className="module-kicker module-kicker-navy">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+              <path d="M3 3.5H13V10.5H7.2L4.2 13V10.5H3V3.5Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+            </svg>
+            {uiLang === "hi" ? "वैकल्पिक AI सहायता" : "Optional AI Help"}
+          </p>
+          <h2 id="tutor-heading" className="section-title">
+            {copy.heading}
+          </h2>
+        </div>
         <span className="status-chip status-chip-generation">
           {copy.packMeta(pack?.id ?? "—", resolvedVersion)}
         </span>
       </div>
 
       <p className="hint">{copy.intro}</p>
-      <p className="error-card studio-alert" role="note">
+      <p className="tutor-privacy-banner studio-alert" role="note">
         <strong>{copy.privacyWarning}</strong>
       </p>
 

@@ -270,9 +270,18 @@ export default function Practice({
   return (
     <section className="card practice-card" aria-labelledby="practice-heading">
       <div className="chapter-top-row">
-        <h2 id="practice-heading" className="section-title">
-          {copy.heading}
-        </h2>
+        <div className="module-header-stack">
+          <p className="module-kicker">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+              <rect x="2.5" y="2.5" width="11" height="11" rx="2.5" stroke="currentColor" strokeWidth="1.6" />
+              <path d="M5.2 8.2L7.1 10.1L10.9 6.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            {uiLang === "hi" ? "स्वयं अभ्यास" : "Guided Practice"}
+          </p>
+          <h2 id="practice-heading" className="section-title">
+            {copy.heading}
+          </h2>
+        </div>
         <div className="studio-inline-row">
           <span className="status-chip status-chip-student">{copy.studentStatus}</span>
           <span className="provenance-badge">{practiceBundle.provenanceLabel}</span>

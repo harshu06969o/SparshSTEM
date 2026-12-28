@@ -706,7 +706,16 @@ export default function Circuit({
       {/* Primary screen-reader and keyboard path kept outside the SVG using the exact same data. */}
       <nav className="card picker-card" aria-label={copy.partPickerLabel}>
         <div className="picker-header">
-          <h2 className="section-heading">{copy.partPickerLabel}</h2>
+          <div className="module-header-stack">
+            <p className="module-kicker">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+                <circle cx="8" cy="8" r="5" stroke="currentColor" strokeWidth="1.6" />
+                <path d="M1 8H3M13 8H15" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+              </svg>
+              {uiLang === "hi" ? "परिपथ अन्वेषक" : "Circuit Explorer"}
+            </p>
+            <h2 className="section-heading">{copy.partPickerLabel}</h2>
+          </div>
           <p className="visited-summary">
             {copy.visitedSummary(visitedIds.size, route.length)}
           </p>
@@ -1063,9 +1072,17 @@ export default function Circuit({
 
       <section className="card experiment-card" aria-labelledby="predict-try-heading">
         <div className="studio-top-row">
-          <h2 id="predict-try-heading" className="section-heading">
-            {uiLang === "hi" ? "अनुमान लगाएँ और आज़माएँ (ऑफ़लाइन)" : "Predict and try (offline)"}
-          </h2>
+          <div className="module-header-stack">
+            <p className="module-kicker module-kicker-amber">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+                <path d="M6 2H10M7 2V6L3.5 12.2A1.2 1.2 0 0 0 4.55 14H11.45A1.2 1.2 0 0 0 12.5 12.2L9 6V2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              {uiLang === "hi" ? "त्वरित प्रयोग" : "Quick Experiment"}
+            </p>
+            <h2 id="predict-try-heading" className="section-heading">
+              {uiLang === "hi" ? "अनुमान लगाएँ और आज़माएँ (ऑफ़लाइन)" : "Predict and try (offline)"}
+            </h2>
+          </div>
           {experiment.usesTeachingVariant && (
             <span className="provenance-badge">
               {uiLang === "hi" ? "मूल शिक्षण रूपांतरण (पाठ्यपुस्तक नहीं)" : "Original teaching variant"}
@@ -1107,9 +1124,11 @@ export default function Circuit({
           </div>
         ) : (
           <div className="experiment-body">
-            <p className="experiment-prompt" lang="hi">
-              स्विच खोलने पर बल्ब का क्या होगा?
-            </p>
+            <div className="experiment-prompt-box">
+              <p className="experiment-prompt" lang="hi">
+                स्विच खोलने पर बल्ब का क्या होगा?
+              </p>
+            </div>
 
             {!outcomeRevealed ? (
               <div className="study-action-row" role="group" aria-label={uiLang === "hi" ? "अनुमान चुनें" : "Choose a prediction"}>

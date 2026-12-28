@@ -1015,9 +1015,31 @@ export default function App() {
       </div>
 
       <header className="top-bar">
-        <p className="brand" lang="en">
-          SparshSTEM
-        </p>
+        <div className="brand-group">
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" focusable="false">
+              <path
+                d="M4 12H8L10.5 7L13.5 17L16 12H20"
+                stroke="#F6C765"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <circle cx="4" cy="12" r="2.1" fill="#E5F3F1" />
+              <circle cx="20" cy="12" r="2.1" fill="#E5F3F1" />
+            </svg>
+          </span>
+          <div className="brand-text">
+            <p className="brand" lang="en">
+              SparshSTEM
+            </p>
+            <p className="brand-tagline">
+              {uiLang === "hi"
+                ? "सरल, सुलभ विज्ञान अध्ययन"
+                : "Accessible STEM Learning"}
+            </p>
+          </div>
+        </div>
         <div
           className="lang-switch"
           role="group"
@@ -1280,6 +1302,11 @@ export default function App() {
             </section>
 
             <section className="card hero-card">
+              <p className="hero-eyebrow">
+                {uiLang === "hi"
+                  ? "सुलभ अध्ययन · ऑफ़लाइन तैयार"
+                  : "Accessible Learning · Offline Ready"}
+              </p>
               <h1 className="lesson-title" lang={uiLang === "hi" ? "hi" : "en"}>
                 {uiLang === "hi" ? pack.titleHi : pack.titleEn}
               </h1>
@@ -1290,6 +1317,21 @@ export default function App() {
               >
                 {uiLang === "hi" ? pack.titleEn : pack.titleHi}
               </p>
+
+              <ul className="hero-meta-strip" aria-label={uiLang === "hi" ? "पाठ की विशेषताएँ" : "Lesson features"}>
+                <li className="hero-pill">
+                  {uiLang === "hi" ? "परिपथ अन्वेषण" : "Interactive circuit"}
+                </li>
+                <li className="hero-pill">
+                  {uiLang === "hi" ? "ध्वनि ग्राफ़" : "Sound graph"}
+                </li>
+                <li className="hero-pill">
+                  {uiLang === "hi" ? "MathML समीकरण" : "MathML equations"}
+                </li>
+                <li className="hero-pill">
+                  {uiLang === "hi" ? "अभ्यास प्रश्न" : "Practice quiz"}
+                </li>
+              </ul>
 
               <div className="progress-block">
                 <p className="progress-text">{progressText}</p>
@@ -1362,14 +1404,14 @@ export default function App() {
                     </button>
                   )}
                 </div>
-                <div className="button-row">
+                <div className="section-jump-grid">
                   {[...pack.sections]
                     .sort((a, b) => a.order - b.order)
                     .map((sec) => (
                       <button
                         key={sec.id}
                         type="button"
-                        className="btn btn-quiet"
+                        className="btn section-jump-btn"
                         onClick={() => handleJumpToSection(sec)}
                       >
                         {sec.order}. {uiLang === "hi" ? sec.titleHi : sec.titleEn || sec.titleHi}

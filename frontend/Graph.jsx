@@ -267,9 +267,18 @@ export default function Graph({
   return (
     <section className="card graph-card" aria-labelledby="vi-graph-heading">
       <div className="studio-top-row">
-        <h2 id="vi-graph-heading" className="section-heading">
-          {uiLang === "hi" ? "विभवांतर–धारा (V–I) आरेख और ध्वनि रुझान" : "Voltage–current (V–I) graph & sonified trend"}
-        </h2>
+        <div className="module-header-stack">
+          <p className="module-kicker">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+              <path d="M2.5 2.5V13.5H13.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M4.5 11L8 7.5L10.2 9.2L13 5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            {uiLang === "hi" ? "ध्वनि ग्राफ़" : "Sound Graph"}
+          </p>
+          <h2 id="vi-graph-heading" className="section-heading">
+            {uiLang === "hi" ? "विभवांतर–धारा (V–I) आरेख और ध्वनि रुझान" : "Voltage–current (V–I) graph & sonified trend"}
+          </h2>
+        </div>
         <span className="provenance-badge">
           {isWorkedExample
             ? uiLang === "hi"

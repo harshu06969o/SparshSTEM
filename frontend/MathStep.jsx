@@ -352,9 +352,17 @@ export default function MathStep({
   return (
     <section className="card math-card" aria-labelledby="math-step-heading">
       <div className="chapter-top-row">
-        <h2 id="math-step-heading" className="section-title">
-          {copy.heading}
-        </h2>
+        <div className="module-header-stack">
+          <p className="module-kicker module-kicker-navy">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+              <path d="M3 4.5H13M3 11.5H13M5.5 7L4 8.5L5.5 10M10.5 7L12 8.5L10.5 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            {uiLang === "hi" ? "समीकरण अन्वेषक" : "Equation Explorer"}
+          </p>
+          <h2 id="math-step-heading" className="section-title">
+            {copy.heading}
+          </h2>
+        </div>
         <span className="provenance-badge">
           {isOriginalDemo ? copy.demoBadge : copy.reviewedBadge}
         </span>
